@@ -1,0 +1,16 @@
+# Core runtime dependencies for ppt-design-hub scripts
+python-pptx>=1.0.0
+matplotlib>=3.8.0
+Pillow>=10.0.0
+lxml>=5.0.0
+pymupdf>=1.24.0
+
+# Optional (Windows PowerPoint COM PDF export in render_preview.py):
+# pywin32>=306
+
+# Optional (Linux/macOS/headless PDF rendering alternative to PowerPoint COM):
+# pypdfium2>=4.0.0
+# + system LibreOffice (soffice) or poppler-utils (pdftoppm)
+
+# Optional (for companion skills yu-apple 4K PNG/PDF and diagram-design PNG/PDF export):
+# playwright>=1.48.0

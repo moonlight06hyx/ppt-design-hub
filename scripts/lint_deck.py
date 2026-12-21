@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+"""Deterministic P0/P1 linter for PPTX and HTML slide decks.
+
+Exits with code 1 if ANY P0 blocking defect is detected, 0 if PASS.
+Run before visual PNG inspection so objective rules (font size, shadows,
+raw underscores, Unicode sub/sup tofu risk, Linux-only CJK fonts,
+placeholders/template leaks, contrast, collisions, badge/box overflow,
+page-number totals, title alignment drift, bullet consistency, bounds)
+cannot be glossed over.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import re
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+BODY_PT_FLOOR = 13.5
+TABLE_PT_FLOOR = 12.0
+CAPTION_PT_FLOOR = 12.0
+CAPTION_MAX_CHARS = 55
+CAPTION_MAX_LINES = 2
+FOOTER_MAX_CHARS = 80
+TOP_MARGIN_RATIO = 0.12     # top 12% strip (page numbers / tiny section tags)
+FOOTER_ZONE_RATIO = 0.88    # bottom 12% strip (footer / page numbers)
+OOB_TOLERANCE_IN = 0.08
+MIN_CONTRAST_RATIO = 2.5    # catches severe dark-on-dark / light-on-light failures
+
+HTML_BODY_PX_720 = 18.0
+HTML_BODY_PX_1080 = 24.0    # yu-apple 1920x1080 logical canvas (deck-dna.md: 24-32 px body)
+
+PLACEHOLDER_PATTERNS = [
+    re.compile(r"\bTODO\b", re.IGNORECASE),
+    re.compile(r"\bTBD\b", re.IGNORECASE),
+    re.compile(r"\[Insert\b", re.IGNORECASE),
+    re.compile(r"\bLorem ipsum\b", re.IGNORECASE),
+    re.compile(r"\bXXX\b"),
+    re.compile(r"GENERAL PRESENTATION TEMPLATE", re.IGNORECASE),
+    re.compile(r"在新标签页中打开"),
+    re.compile(r"点击此处添加"),
+    re.compile(r"点击添加(?:标题|文本|内容)"),
+    re.compile(r"点击输入"),
+    re.compile(r"加入(?:你的)?文字(?:描述)?"),
+    re.compile(r"在此录入"),
+    re.compile(r"这里输入"),
+    re.compile(r"\b202X\b"),
+    re.compile(r"\bPART\s+FORE\b", re.IGNORECASE),
+]
+
+# Full identifier tokens containing underscore(s), so we can separate ML/code snake_case
+# (e.g. val_p_mean, atomic_radius_min, load_dataset) from raw math/chemical subscripts
+# (e.g. q_V, tau_w, v_max, TiₓSiᵧN_H).
+UNDERSCORE_TOKEN_RE = re.compile(r"[A-Za-z\u0370-\u03FF0-9\u2070-\u209F]+(?:_[A-Za-z\u0370-\u03FF0-9]+)+")
+MATH_SUB_RE = re.compile(r"^[A-Za-z\u0370-\u03FF]{1,3}_[A-Za-z\u0370-\u03FF0-9]{1,3}$")
+CHEM_SUB_RE = re.compile(r"[\u2070-\u209F][A-Za-z]+_[HL0-9A-Za-z]{1,2}$")
+CODE_SUFFIXES = (
+    "_mean", "_min", "_max", "_std", "_dev", "_range", "_count", "_score",
+    "_dataset", "_gap", "_id", "_no", "_key", "_rf", "_gb", "_elements",
+)
+URL_RE = re.compile(r"https?://\S+")
+PAGE_NUM_RE = re.compile(r"^\s*(\d{1,3})\s*(?:/\s*(\d{1,3}))?\s*$")
+
+# Raw Unicode superscript/subscript block (U+2070-U+209F: ⁰⁴⁻⁹⁺⁻₀₋₉ₓₙ etc.)
+# Windows Microsoft YaHei / SimSun lack these glyphs and render tofu boxes (□□) in PowerPoint.
+UNICODE_SUBSUP_RE = re.compile(r"[\u2070-\u209F]")
+# Decorative spaced middle-dot separators ("A · B") or leading dot bullets ("· item"); ignores unit dots like "mS·cm"
+DECORATIVE_DOT_RE = re.compile(r"(?:\s·\s|^\s*·\s+)", re.MULTILINE)
+
+# Deterministic AI-prose & rhetorical-question title checks (P1 warnings so legitimate academic exceptions never deadlock)
+QUESTION_TITLE_RE = re.compile(r"(?:[？?]\s*$|(?:^|[：:，,—\-]\s*)(?:为何|为什么|如何|怎么))")
+AI_PROSE_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
+    ("contrast-cliche", re.compile(r"不是[^，。；;]{1,25}[，,]?而是|不仅是[^，。；;]{1,25}[，,]?更是|只是起点[；;，,][^。；;]{1,25}才是")),
+    ("from-to-slogan", re.compile(r"从[“\"「][^”\"」]{1,16}[”\"」]\s*到\s*[“\"「][^”\"」]{1,16}[”\"」]")),
+    ("ai-metaphor", re.compile(r"(?:补[上齐]|最后)?一块拼图|课程收束|底层逻辑|闭环赋能|全链路|核心抓手")),
+    ("translationese", re.compile(r"为[^，。；;]{2,24}提供[^，。；;]{0,12}(?:支持|支撑|保障|思路)")),
+]
+DEFENSIVE_HEDGE_RE = re.compile(
+    r"(?:读图边界|结论边界|不能单独证明|不能据此|不外推为|≠[^。；;]{0,16}绝对证明|不等于[^。；;]{0,12}(?:实测|室温平衡)|遗憾的是|仍有明显不足|存在一定局限|效果有限)"
+)
+
+# Linux-only CJK fonts not pre-installed on Windows PowerPoint (cause fallback + tofu/metric drift)
+NON_WINDOWS_FONTS = (
+    "noto sans cjk",
+    "noto serif cjk",
+    "wenquanyi",
+    "ar pl ",
+    "droid sans fallback",
+    "source han sans",
+    "source han serif",
+)
+
+
+def _strip_urls(text: str) -> str:
+    return URL_RE.sub("", text)
+
+
+def _find_placeholders(text: str) -> List[str]:
+    hits = []
+    for pat in PLACEHOLDER_PATTERNS:
+        m = pat.search(text)
+        if m:
+            hits.append(m.group(0))
+    return hits
+
+
+def _find_raw_underscores(text: str) -> List[str]:
+    cleaned = _strip_urls(text)
+    hits = []
+    for m in UNDERSCORE_TOKEN_RE.finditer(cleaned):
+        token = m.group(0)
+        low = token.lower()
+        # Skip multi-segment snake_case code/ML feature names (e.g. val_p_mean, matbench_expt_gap)
+        prefix = token.split("_", 1)[0]
+        if token.count("_") >= 2 or (len(prefix) >= 2 and low.endswith(CODE_SUFFIXES)):
+            continue
+        if MATH_SUB_RE.match(token) or CHEM_SUB_RE.search(token):
+            hits.append(token)
+    return hits
+
+
+def _find_unicode_subsup(text: str) -> List[str]:
+    chars = sorted(set(UNICODE_SUBSUP_RE.findall(text)))
+    return chars
+
+
+def _is_non_windows_font(font_name: Optional[str]) -> bool:
+    if not font_name:
+        return False
+    low = font_name.strip().lower()
+    return any(bad in low for bad in NON_WINDOWS_FONTS)
+
+
+def _effective_pt(run, paragraph) -> Optional[float]:
+    if run.font.size is not None:
+        return run.font.size.pt
+    if paragraph.font.size is not None:
+        return paragraph.font.size.pt
+    return None
+
+
+def _effective_font_names(run, paragraph) -> List[str]:
+    """Return all explicit typeface names (Latin, East Asian <a:ea>, Complex <a:cs>)."""
+    from pptx.oxml.ns import qn
+
+    names: List[str] = []
+    for owner in (run.font, paragraph.font):
+        if owner.name:
+            names.append(owner.name)
+    for xml_el in (run._r,):
+        rPr = xml_el.find(qn("a:rPr"))
+        if rPr is None:
+            continue
+        for tag in ("a:latin", "a:ea", "a:cs"):
+            el = rPr.find(qn(tag))
+            if el is not None:
+                tf = el.get("typeface")
+                if tf and not tf.startswith("+"):
+                    names.append(tf)
+    pPr = paragraph._p.find(qn("a:pPr"))
+    if pPr is not None:
+        defRPr = pPr.find(qn("a:defRPr"))
+        if defRPr is not None:
+            for tag in ("a:latin", "a:ea", "a:cs"):
+                el = defRPr.find(qn(tag))
+                if el is not None:
+                    tf = el.get("typeface")
+                    if tf and not tf.startswith("+"):
+                        names.append(tf)
+    # Deduplicate while preserving order
+    return list(dict.fromkeys(names))
+
+
+def _is_short_caption(full_text: str, para_count: int) -> bool:
+    lines = [ln for ln in full_text.splitlines() if ln.strip()]
+    return len(full_text) <= CAPTION_MAX_CHARS and len(lines) <= CAPTION_MAX_LINES and para_count <= CAPTION_MAX_LINES
+
+
+def _rel_luminance(rgb: Tuple[int, int, int]) -> float:
+    def ch(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+    r, g, b = rgb
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+
+def _contrast_ratio(rgb1: Tuple[int, int, int], rgb2: Tuple[int, int, int]) -> float:
+    l1, l2 = _rel_luminance(rgb1), _rel_luminance(rgb2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _get_solid_rgb(fill) -> Optional[Tuple[int, int, int]]:
+    try:
+        from pptx.enum.dml import MSO_FILL
+        if fill.type == MSO_FILL.SOLID and fill.fore_color and fill.fore_color.rgb:
+            c = fill.fore_color.rgb
+            return (c[0], c[1], c[2])
+    except Exception:
+        pass
+    return None
+
+
+def _get_slide_bg_rgb(slide, slide_w: float = 0.0, slide_h: float = 0.0) -> Optional[Tuple[int, int, int]]:
+    try:
+        bg = _get_solid_rgb(slide.background.fill)
+        if bg is not None:
+            return bg
+    except Exception:
+        pass
+    # Fallback: detect a full-bleed background rectangle covering >= 90% of the slide
+    if slide_w > 0 and slide_h > 0:
+        slide_area = slide_w * slide_h
+        for shape in slide.shapes:
+            try:
+                if shape.has_text_frame and shape.text_frame.text.strip():
+                    continue
+                if shape.has_table:
+                    continue
+                if all(v is not None for v in (shape.left, shape.top, shape.width, shape.height)):
+                    area = shape.width.inches * shape.height.inches
+                    if area >= slide_area * 0.90:
+                        fg = _get_solid_rgb(shape.fill)
+                        if fg is not None:
+                            return fg
+            except Exception:
+                continue
+    return None
+
+
+def _estimate_text_metrics(shape, default_pt: float = 14.0) -> Tuple[float, float, bool]:
+    """Return (est_max_line_width_in, est_total_height_in, badge_wrap)."""
+    if not shape.has_text_frame or shape.width is None:
+        return 0.0, 0.0, False
+    tf = shape.text_frame
+    margin_lr = ((tf.margin_left or 0) + (tf.margin_right or 0)) / 914400.0
+    margin_tb = ((tf.margin_top or 0) + (tf.margin_bottom or 0)) / 914400.0
+    avail_w = max(shape.width.inches - margin_lr, 0.12)
+
+    total_h = margin_tb
+    max_line_w = 0.0
+    badge_wrap = False
+    full_text = tf.text.strip()
+
+    for p in tf.paragraphs:
+        txt = p.text.strip()
+        if not txt:
+            continue
+        pts = [r.font.size.pt for r in p.runs if r.text.strip() and r.font.size is not None]
+        pt = max(pts) if pts else (p.font.size.pt if p.font.size is not None else default_pt)
+        cjk = sum(1 for c in txt if "\u4e00" <= c <= "\u9fff" or "\u3000" <= c <= "\u303f")
+        other = len(txt) - cjk
+        est_w = (cjk * 1.02 + other * 0.58) * (pt / 72.0)
+        max_line_w = max(max_line_w, min(est_w, avail_w) + margin_lr)
+        lines = max(1, math.ceil(est_w / avail_w))
+        if len(full_text) <= 8 and lines >= 2 and avail_w < 1.05:
+            badge_wrap = True
+        total_h += lines * (pt / 72.0) * 1.28
+
+    return max_line_w, total_h, badge_wrap
+
+
+def _box_overlap_area(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> float:
+    x1 = max(a[0], b[0])
+    y1 = max(a[1], b[1])
+    x2 = min(a[2], b[2])
+    y2 = min(a[3], b[3])
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    return (x2 - x1) * (y2 - y1)
+
+
+def _lint_shape(
+    shape,
+    idx: int,
+    total_slides: int,
+    slide_w: float,
+    slide_h: float,
+    slide_bg_rgb: Optional[Tuple[int, int, int]],
+    p0: List[str],
+    p1: List[str],
+    text_boxes: List[
+        Tuple[
+            str,
+            str,
+            Tuple[float, float, float, float],
+            Tuple[float, float, float, float],
+            Tuple[float, float, float, float],
+        ]
+    ],
+    logo_boxes: List[Tuple[str, Tuple[float, float, float, float]]],
+    title_y_candidates: List[float],
+    bad_fonts_seen: Set[str],
+    is_top_level: bool = True,
+    y_offset_in: float = 0.0,
+    y_scale: float = 1.0,
+) -> None:
+    from pptx.enum.dml import MSO_FILL
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.oxml.ns import qn
+
+    # Recurse into grouped shapes (common in ppt-master SVG->PPTX exports), propagating slide-relative Y offset
+    if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+        child_y_off = y_offset_in
+        child_y_scale = y_scale
+        try:
+            xfrm = shape._element.find(qn("p:grpSpPr"))
+            if xfrm is not None:
+                xfrm = xfrm.find(qn("a:xfrm"))
+            if xfrm is not None:
+                off = xfrm.find(qn("a:off"))
+                ch_off = xfrm.find(qn("a:chOff"))
+                ext = xfrm.find(qn("a:ext"))
+                ch_ext = xfrm.find(qn("a:chExt"))
+                if off is not None and ch_off is not None:
+                    oy = int(off.get("y", "0")) / 914400.0
+                    cy = int(ch_off.get("y", "0")) / 914400.0
+                    sy = 1.0
+                    if ext is not None and ch_ext is not None:
+                        e_cy = int(ext.get("cy", "0"))
+                        c_cy = int(ch_ext.get("cy", "0"))
+                        if c_cy > 0 and e_cy > 0:
+                            sy = e_cy / c_cy
+                    child_y_off = y_offset_in + oy * y_scale - cy * sy * y_scale
+                    child_y_scale = y_scale * sy
+        except Exception:
+            pass
+        for child in shape.shapes:
+            _lint_shape(
+                child, idx, total_slides, slide_w, slide_h, slide_bg_rgb,
+                p0, p1, text_boxes, logo_boxes, title_y_candidates, bad_fonts_seen,
+                is_top_level=False, y_offset_in=child_y_off, y_scale=child_y_scale,
+            )
+        return
+
+    has_coords = all(v is not None for v in (shape.left, shape.top, shape.width, shape.height))
+    l_in = shape.left.inches if has_coords else 0.0
+    t_in = shape.top.inches if has_coords else 0.0
+    r_in = l_in + (shape.width.inches if has_coords else 0.0)
+    b_in = t_in + (shape.height.inches if has_coords else 0.0)
+
+    has_visible_text = shape.has_text_frame and bool(shape.text_frame.text.strip())
+    is_content_shape = has_visible_text or shape.has_table or shape.shape_type == MSO_SHAPE_TYPE.CHART
+
+    # Track top-right logo pictures for header collision checks
+    if is_top_level and has_coords and shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+        if t_in < slide_h * 0.18 and l_in > slide_w * 0.65:
+            logo_boxes.append((shape.name, (l_in, t_in, r_in, b_in)))
+
+    # 1. Out-of-bounds check (only for content-bearing shapes; ignore decorative edge-bleed shapes)
+    if is_top_level and has_coords and is_content_shape:
+        if (
+            l_in < -OOB_TOLERANCE_IN
+            or t_in < -OOB_TOLERANCE_IN
+            or r_in > slide_w + OOB_TOLERANCE_IN
+            or b_in > slide_h + OOB_TOLERANCE_IN
+        ):
+            p0.append(
+                f"[P0 OUT_OF_BOUNDS] Slide {idx}: content shape '{shape.name}' extends outside canvas "
+                f"({l_in:.2f}, {t_in:.2f})->({r_in:.2f}, {b_in:.2f}) vs ({slide_w:.2f}x{slide_h:.2f} in)."
+            )
+
+    # 2. Default theme shadow check on flat shapes
+    sp = shape._element
+    style_el = sp.find(qn("p:style"))
+    if style_el is not None:
+        eff_ref = style_el.find(qn("a:effectRef"))
+        if eff_ref is not None and eff_ref.get("idx", "0") not in ("0", ""):
+            p0.append(
+                f"[P0 DEFAULT_SHADOW] Slide {idx}: shape '{shape.name}' has "
+                f"<a:effectRef idx=\"{eff_ref.get('idx')}\">. Call strip_shadow(shape)."
+            )
+
+    in_footer_zone = is_top_level and t_in >= slide_h * FOOTER_ZONE_RATIO
+    in_top_margin = is_top_level and b_in <= slide_h * TOP_MARGIN_RATIO
+
+    # 3. Tables
+    if shape.has_table:
+        for row in shape.table.rows:
+            for cell in row.cells:
+                if getattr(cell, "is_spanned", False):
+                    continue
+                text = cell.text.strip()
+                if not text:
+                    continue
+                for ph in _find_placeholders(text):
+                    p0.append(f"[P0 PLACEHOLDER] Slide {idx} table: found '{ph}' in '{text[:40]}'")
+                for us in _find_raw_underscores(text):
+                    p0.append(f"[P0 RAW_UNDERSCORE] Slide {idx} table: raw '{us}' in '{text[:40]}'")
+                if re.search(r"\n[ \t]{2,}", cell.text):
+                    p1.append(
+                        f"[P1 TABLE_INDENT] Slide {idx} table: cell '{text[:30]}' has leading spaces after manual newline. Strip extra indent spaces."
+                    )
+                uni_ss = _find_unicode_subsup(text)
+                if uni_ss:
+                    p0.append(
+                        f"[P0 UNICODE_SUBSUP] Slide {idx} table: raw Unicode sub/sup {''.join(uni_ss)} in '{text[:35]}'. "
+                        "Use add_rich_runs('_{sub}'/'^{sup}') OOXML baseline so Windows PowerPoint never renders tofu boxes."
+                    )
+                for p in cell.text_frame.paragraphs:
+                    for r in p.runs:
+                        rt = r.text.strip()
+                        if not rt:
+                            continue
+                        for fname in _effective_font_names(r, p):
+                            if _is_non_windows_font(fname) and fname not in bad_fonts_seen:
+                                bad_fonts_seen.add(fname)
+                                p0.append(
+                                    f"[P0 NON_WINDOWS_FONT] Slide {idx} table: Linux-only CJK font '{fname}' is not pre-installed on Windows PowerPoint. "
+                                    "Use 'Microsoft YaHei' / 'DengXian' / 'SimHei' / 'Arial'."
+                                )
+                        pt = _effective_pt(r, p)
+                        if pt is not None and pt < TABLE_PT_FLOOR:
+                            p0.append(
+                                f"[P0 TINY_FONT] Slide {idx} table: {pt:.1f} pt < {TABLE_PT_FLOOR} pt "
+                                f"on '{rt[:35]}'. Split columns/slides; never shrink font."
+                            )
+        return
+
+    # 4. Text frames
+    if not has_visible_text:
+        return
+
+    full_text = shape.text_frame.text.strip()
+    is_page_num = bool(PAGE_NUM_RE.match(full_text))
+
+    # 4a. Check X / Y page-number total mismatch (only inside top/bottom margin zones)
+    m_pg = PAGE_NUM_RE.match(full_text)
+    if (in_footer_zone or in_top_margin) and m_pg and m_pg.group(2):
+        claimed_total = int(m_pg.group(2))
+        if claimed_total != total_slides:
+            p0.append(
+                f"[P0 PAGE_NUM_MISMATCH] Slide {idx}: page indicator '{full_text}' claims {claimed_total} slides, "
+                f"actual deck has {total_slides} slides."
+            )
+
+    if in_footer_zone and len(full_text) > FOOTER_MAX_CHARS:
+        p0.append(
+            f"[P0 FOOTER_STUFFING] Slide {idx}: footer-zone shape '{shape.name}' holds {len(full_text)} chars "
+            f"(max {FOOTER_MAX_CHARS}). Move content into body or split slide."
+        )
+
+    for ph in _find_placeholders(full_text):
+        p0.append(f"[P0 PLACEHOLDER] Slide {idx}: found '{ph}' in '{full_text[:45]}'")
+
+    for us in _find_raw_underscores(full_text):
+        p0.append(
+            f"[P0 RAW_UNDERSCORE] Slide {idx}: raw '{us}' in '{full_text[:45]}'. "
+            "Use add_rich_runs('_{sub}') or render_formula_png()."
+        )
+
+    uni_ss = _find_unicode_subsup(full_text)
+    if uni_ss:
+        p0.append(
+            f"[P0 UNICODE_SUBSUP] Slide {idx}: raw Unicode sub/sup {''.join(uni_ss)} in '{full_text[:40]}'. "
+            "Use add_rich_runs('_{sub}'/'^{sup}') OOXML baseline so Windows PowerPoint never renders tofu boxes."
+        )
+
+    # Check mixed bullet styles (· vs • vs ➤) inside the same text box
+    lead_markers = set()
+    for p in shape.text_frame.paragraphs:
+        st = p.text.lstrip()
+        if st and st[0] in ("·", "•", "▪", "➤", "▸"):
+            lead_markers.add(st[0])
+    if len(lead_markers) >= 2:
+        p1.append(
+            f"[P1 BULLET_MIX] Slide {idx}: shape '{shape.name}' mixes bullet markers {sorted(lead_markers)}."
+        )
+
+    # Track likely content-slide title Y position (top 25%, >= 20 pt)
+    max_pt = 0.0
+    for p in shape.text_frame.paragraphs:
+        for r in p.runs:
+            pt = _effective_pt(r, p)
+            if pt:
+                max_pt = max(max_pt, pt)
+    if is_top_level and has_coords and 0.1 < t_in < slide_h * 0.26 and max_pt >= 20.0 and len(full_text) <= 45:
+        title_y_candidates.append(t_in)
+
+    # Check rhetorical-question titles (cover & slide headings >= 20 pt in upper 60% of slide)
+    one_line_title = re.sub(r"\s+", " ", full_text).strip()
+    effective_t_in = y_offset_in + t_in * y_scale
+    if (
+        max_pt >= 20.0
+        and effective_t_in < slide_h * 0.60
+        and len(one_line_title) <= 45
+        and not re.search(r"\b(Q\s*&\s*A|FAQ)\b", one_line_title, re.IGNORECASE)
+        and QUESTION_TITLE_RE.search(one_line_title)
+    ):
+        p1.append(
+            f"[P1 QUESTION_TITLE] Slide {idx}: title '{one_line_title}' uses a rhetorical question hook. "
+            "Prefer a crisp declarative statement or plain noun phrase; place real research questions inside body copy."
+        )
+
+    # Check classic AI-prose clichés / translation-ese in visible text (skip footers/sources)
+    if not in_footer_zone:
+        cleaned_prose = _strip_urls(full_text)
+        for label, pat in AI_PROSE_PATTERNS:
+            m_ai = pat.search(cleaned_prose)
+            if m_ai:
+                p1.append(
+                    f"[P1 AI_PROSE_PATTERN] Slide {idx} ({label}): '{m_ai.group(0)}' sounds templated/AI-like. "
+                    "Tighten with natural phrasing (humanizer-zh / stop-slop) while keeping technical facts intact."
+                )
+
+    # 4b. Contrast, font portability, and font-size check
+    bg_rgb = None
+    try:
+        if hasattr(shape, "fill"):
+            if shape.fill.type == MSO_FILL.SOLID:
+                bg_rgb = _get_solid_rgb(shape.fill)
+            elif shape.fill.type in (MSO_FILL.BACKGROUND, None):
+                bg_rgb = slide_bg_rgb
+    except Exception:
+        bg_rgb = None
+
+    short_caption = _is_short_caption(full_text, len(shape.text_frame.paragraphs))
+    min_allowed = CAPTION_PT_FLOOR if short_caption else BODY_PT_FLOOR
+    exempt_margin_meta = (in_footer_zone and len(full_text) <= FOOTER_MAX_CHARS) or (
+        in_top_margin and (is_page_num or len(full_text) <= 18)
+    )
+
+    for p in shape.text_frame.paragraphs:
+        if p.runs:
+            washed_out_flagged = False
+            contrast_failed = False
+            for r in p.runs:
+                rt = r.text.strip()
+                if not rt:
+                    continue
+                for fname in _effective_font_names(r, p):
+                    if _is_non_windows_font(fname) and fname not in bad_fonts_seen:
+                        bad_fonts_seen.add(fname)
+                        p0.append(
+                            f"[P0 NON_WINDOWS_FONT] Slide {idx}: Linux-only CJK font '{fname}' is not pre-installed on Windows PowerPoint. "
+                            "Use 'Microsoft YaHei' / 'DengXian' / 'SimHei' / 'Arial'."
+                        )
+                if (
+                    not washed_out_flagged
+                    and not exempt_margin_meta
+                    and not short_caption
+                    and len(full_text) >= 25
+                    and not r.font.bold
+                ):
+                    try:
+                        effective_bg = bg_rgb if bg_rgb is not None else slide_bg_rgb
+                        surface_is_light = (effective_bg is None) or (_rel_luminance(effective_bg) > 0.72)
+                        if surface_is_light and r.font.color and r.font.color.rgb:
+                            fg = (r.font.color.rgb[0], r.font.color.rgb[1], r.font.color.rgb[2])
+                            # Threshold 42 catches documented slate grays like #64748B (spread=39)
+                            if min(fg) >= 82 and max(fg) <= 155 and (max(fg) - min(fg)) <= 42:
+                                p1.append(
+                                    f"[P1 WASHED_OUT_BODY] Slide {idx}: body text '{rt[:30]}' uses muted AI-gray RGB({fg[0]},{fg[1]},{fg[2]}). "
+                                    "Use crisp primary dark ink (e.g. #1A222C-#2D3748) for body prose; reserve gray for footers/sources."
+                                )
+                                washed_out_flagged = True
+                    except Exception:
+                        pass
+                if bg_rgb is not None and not contrast_failed:
+                    try:
+                        if r.font.color and r.font.color.rgb:
+                            fg = (r.font.color.rgb[0], r.font.color.rgb[1], r.font.color.rgb[2])
+                            ratio = _contrast_ratio(fg, bg_rgb)
+                            if ratio < MIN_CONTRAST_RATIO:
+                                p0.append(
+                                    f"[P0 LOW_CONTRAST] Slide {idx}: shape '{shape.name}' text '{rt[:30]}' "
+                                    f"has contrast {ratio:.2f}:1 (< {MIN_CONTRAST_RATIO}:1) against background."
+                                )
+                                contrast_failed = True
+                    except Exception:
+                        pass
+                pt = _effective_pt(r, p)
+                if pt is None or exempt_margin_meta:
+                    continue
+                if pt < min_allowed:
+                    p0.append(
+                        f"[P0 TINY_FONT] Slide {idx}: {pt:.1f} pt < {min_allowed} pt on '{rt[:40]}'. "
+                        "Do NOT shrink font size! Tighten phrasing directly or split this slide."
+                    )
+        elif p.text.strip():
+            # Always check NON_WINDOWS_FONT on paragraph defRPr even in margin meta
+            p_fonts: List[str] = []
+            if p.font.name:
+                p_fonts.append(p.font.name)
+            pPr = p._p.find(qn("a:pPr"))
+            if pPr is not None:
+                defRPr = pPr.find(qn("a:defRPr"))
+                if defRPr is not None:
+                    for tag in ("a:latin", "a:ea", "a:cs"):
+                        el = defRPr.find(qn(tag))
+                        if el is not None:
+                            tf = el.get("typeface")
+                            if tf and not tf.startswith("+"):
+                                p_fonts.append(tf)
+            for fname in dict.fromkeys(p_fonts):
+                if _is_non_windows_font(fname) and fname not in bad_fonts_seen:
+                    bad_fonts_seen.add(fname)
+                    p0.append(
+                        f"[P0 NON_WINDOWS_FONT] Slide {idx}: Linux-only CJK font '{fname}' is not pre-installed on Windows PowerPoint."
+                    )
+            if not exempt_margin_meta and p.font.size is not None:
+                pt = p.font.size.pt
+                if pt < min_allowed:
+                    p0.append(
+                        f"[P0 TINY_FONT] Slide {idx}: {pt:.1f} pt < {min_allowed} pt on '{p.text.strip()[:40]}'. "
+                        "Do NOT shrink font size! Tighten phrasing directly or split this slide."
+                    )
+
+    # 4c. Narrow-box badge wrap (including top-margin 01/02 header badges) & vertical overflow check
+    if is_top_level and has_coords:
+        est_w, est_h, badge_wrap = _estimate_text_metrics(shape)
+        if badge_wrap and not in_footer_zone:
+            p0.append(
+                f"[P0 BADGE_ORPHAN_WRAP] Slide {idx}: narrow badge/tag '{full_text}' in '{shape.name}' "
+                f"(width={shape.width.inches:.2f} in) wraps awkwardly. Widen the badge or shorten label."
+            )
+        elif not exempt_margin_meta and shape.height.inches > 0.15 and est_h > shape.height.inches * 1.35 and len(full_text) > 12:
+            p1.append(
+                f"[P1 TEXT_OVERFLOW_RISK] Slide {idx}: '{shape.name}' ('{full_text[:28]}...') "
+                f"estimated text height {est_h:.2f} in > box height {shape.height.inches:.2f} in."
+            )
+
+        area = shape.width.inches * shape.height.inches
+        if not exempt_margin_meta and area < (slide_w * slide_h * 0.45):
+            ink_box = (l_in, t_in, min(r_in, l_in + est_w), min(b_in, t_in + max(est_h, 0.3)))
+            # Uncapped vertical ink box catches wrapped KPI/title text spilling into shapes below
+            spill_box = (l_in, t_in, min(r_in, l_in + max(est_w, 0.3)), max(b_in, t_in + est_h))
+            text_boxes.append((shape.name, full_text[:25], (l_in, t_in, r_in, b_in), ink_box, spill_box))
+
+
+def lint_pptx(path: Path, allow_notes: bool = False) -> Tuple[List[str], List[str]]:
+    from pptx import Presentation
+
+    prs = Presentation(str(path))
+    slide_w = prs.slide_width.inches
+    slide_h = prs.slide_height.inches
+    total_slides = len(prs.slides)
+
+    p0: List[str] = []
+    p1: List[str] = []
+    deck_title_ys: List[Tuple[int, float]] = []
+    decorative_dot_count = 0
+    slide_bg_lums: List[Tuple[int, float]] = []
+
+    for idx, slide in enumerate(prs.slides, start=1):
+        slide_bg_rgb = _get_slide_bg_rgb(slide, slide_w, slide_h)
+        slide_bg_lums.append((idx, _rel_luminance(slide_bg_rgb) if slide_bg_rgb is not None else 1.0))
+
+        # Check unwanted Speaker Notes (banned by default unless --allow-notes is explicitly passed)
+        if not allow_notes and slide.has_notes_slide:
+            try:
+                nt = slide.notes_slide.notes_text_frame.text.strip()
+                if nt:
+                    p0.append(
+                        f"[P0 SPEAKER_NOTES] Slide {idx}: Speaker Notes populated ('{nt[:35]}...'). "
+                        "Leave Speaker Notes empty by default unless explicitly requested (or pass --allow-notes)."
+                    )
+            except Exception:
+                pass
+        text_boxes: List[
+            Tuple[
+                str,
+                str,
+                Tuple[float, float, float, float],
+                Tuple[float, float, float, float],
+                Tuple[float, float, float, float],
+            ]
+        ] = []
+        logo_boxes: List[Tuple[str, Tuple[float, float, float, float]]] = []
+        title_y_candidates: List[float] = []
+        bad_fonts_seen: Set[str] = set()
+
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                decorative_dot_count += len(DECORATIVE_DOT_RE.findall(shape.text_frame.text))
+            _lint_shape(
+                shape, idx, total_slides, slide_w, slide_h, slide_bg_rgb,
+                p0, p1, text_boxes, logo_boxes, title_y_candidates, bad_fonts_seen,
+                is_top_level=True,
+            )
+
+        if idx > 1 and idx < total_slides and title_y_candidates:
+            deck_title_ys.append((idx, min(title_y_candidates)))
+
+        # Check actual ink extent of title/header against top-right logos
+        for tname, ttxt, tbox, ink_box, _ in text_boxes:
+            if tbox[1] < slide_h * 0.18:
+                for lname, lbox in logo_boxes:
+                    ov = _box_overlap_area(ink_box, lbox)
+                    if ov > 0.05:
+                        p0.append(
+                            f"[P0 TEXT_COLLISION] Slide {idx}: header '{ttxt}' overlaps logo '{lname}'."
+                        )
+
+        # Check severe pairwise text-box overlap (both static boxes and wrapped vertical spill)
+        for i in range(len(text_boxes)):
+            n1, t1, b1, _, sp1 = text_boxes[i]
+            a1 = max((b1[2] - b1[0]) * (b1[3] - b1[1]), 0.05)
+            sp1_overflowed = sp1[3] > b1[3] + 0.08
+            for j in range(i + 1, len(text_boxes)):
+                n2, t2, b2, _, sp2 = text_boxes[j]
+                a2 = max((b2[2] - b2[0]) * (b2[3] - b2[1]), 0.05)
+                sp2_overflowed = sp2[3] > b2[3] + 0.08
+
+                ov_static = _box_overlap_area(b1, b2)
+                ov_spill = _box_overlap_area(sp1, sp2)
+                min_a = min(a1, a2)
+
+                if (sp1_overflowed or sp2_overflowed) and ov_spill > ov_static + 0.05 and ov_spill / min_a > 0.15:
+                    p0.append(
+                        f"[P0 TEXT_COLLISION] Slide {idx}: wrapped text in '{t1}' ({n1}) spills vertically into '{t2}' ({n2}). "
+                        "Widen box, shorten KPI/title string, or increase vertical gap."
+                    )
+                elif max(a1, a2) / min_a <= 4.0 and ov_static / min_a > 0.28 and ov_static > 0.12:
+                    p1.append(
+                        f"[P1 TEXT_COLLISION] Slide {idx}: '{t1}' ({n1}) overlaps '{t2}' ({n2}). Verify visually."
+                    )
+
+    # Check title Y-anchor consistency across content slides (McKinsey/BCG flip-test)
+    if len(deck_title_ys) >= 4:
+        ys = sorted(y for _, y in deck_title_ys)
+        median_y = ys[len(ys) // 2]
+        drifted = [s for s, y in deck_title_ys if abs(y - median_y) > 0.35]
+        if drifted:
+            p1.append(
+                f"[P1 TITLE_DRIFT] Content-slide title Y position drifts >0.35 in from median ({median_y:.2f} in) on slides {drifted}."
+            )
+
+    # Check abrupt dark-cover / dark-closing bookend split against light body slides
+    if len(slide_bg_lums) >= 4:
+        body_lums = [lum for s, lum in slide_bg_lums[1:-1]]
+        light_body_ratio = sum(1 for lum in body_lums if lum > 0.72) / max(len(body_lums), 1)
+        first_dark = slide_bg_lums[0][1] < 0.15
+        last_dark = slide_bg_lums[-1][1] < 0.15
+        if light_body_ratio >= 0.75 and (first_dark or last_dark):
+            p1.append(
+                "[P1 BOOKEND_BG_SPLIT] Cover/Closing uses a pitch-dark background while interior slides are light. "
+                "Keep cover, body, and closing on the same cohesive surface tone unless dark bookends were explicitly requested."
+            )
+
+    if decorative_dot_count >= 10:
+        p1.append(
+            f"[P1 DOT_SPAM] Deck uses {decorative_dot_count} decorative ' · ' separators/bullets. "
+            "Reserve '·' for scientific compound units (e.g. mS·cm^-1); use whitespace or clean layout alignment instead."
+        )
+
+    # Count defensive disclaimer / hedging phrases across all slides (including grouped shapes)
+    def _count_hedges(shapes_iter) -> int:
+        total = 0
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+        for sh in shapes_iter:
+            if sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+                total += _count_hedges(sh.shapes)
+            elif sh.has_text_frame:
+                total += len(DEFENSIVE_HEDGE_RE.findall(sh.text_frame.text))
+        return total
+
+    hedge_count = sum(_count_hedges(s.shapes) for s in prs.slides)
+    if hedge_count >= 3:
+        p1.append(
+            f"[P1 DEFENSIVE_HEDGING] Deck contains {hedge_count} stacked defensive disclaimer/boundary phrases. "
+            "Trim repetitive disclaimers and state only necessary experimental conditions plainly (anti-defensive-writing / humanizer-zh)."
+        )
+
+    return p0, p1
+
+
+def _detect_html_floor(content: str) -> Tuple[float, str]:
+    """Detect 1920x1080 (yu-apple) vs 1280x720 HTML logical canvas."""
+    if re.search(r"(width\s*:\s*1920px|1920\s*[x×]\s*1080|viewBox\s*=\s*['\"]0\s+0\s+1920\s+1080['\"])", content, re.IGNORECASE):
+        return HTML_BODY_PX_1080, "1920x1080"
+    return HTML_BODY_PX_720, "1280x720"
+
+
+def lint_html(path: Path) -> Tuple[List[str], List[str]]:
+    content = path.read_text(encoding="utf-8", errors="ignore")
+    p0: List[str] = []
+    p1: List[str] = []
+
+    body_floor, canvas_label = _detect_html_floor(content)
+
+    css_vars: Dict[str, float] = {}
+    for m in re.finditer(r"(--[a-zA-Z0-9_-]+)\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*px", content):
+        css_vars[m.group(1).lower()] = float(m.group(2))
+
+    exempt_kw = (
+        "footer", "page-num", "pagenum", "source", "note-meta", "caption", "badge", "meta",
+        "deck-nav", "data-deck-ui", "eyebrow", "small-label",
+    )
+    exempt_token_re = re.compile(r"(?<![a-z0-9-])(foot|nav)(?![a-z0-9-])", re.IGNORECASE)
+
+    css_blocks: List[Tuple[str, str]] = []
+    # Extract <style>...</style> rule blocks so multi-line selectors are accurately matched
+    for sm in re.finditer(r"<style[^>]*>(.*?)</style>", content, flags=re.IGNORECASE | re.DOTALL):
+        style_text = re.sub(r"/\*.*?\*/", "", sm.group(1), flags=re.DOTALL)
+        for bm in re.finditer(r"([^{}]+)\{([^{}]+)\}", style_text):
+            css_blocks.append((bm.group(1).strip().lower(), bm.group(2)))
+    table_floor = 22.0 if canvas_label == "1920x1080" else 15.0
+    table_re = re.compile(r"\b(table|thead|tbody|tr|td|th)\b", re.IGNORECASE)
+
+    # Also scan inline style="..." attributes (support inner quotes via backreference; confine tag_ctx to current tag)
+    for im in re.finditer(r'style\s*=\s*(["\'])(.*?)\1', content, flags=re.IGNORECASE | re.DOTALL):
+        tag_start = content.rfind("<", 0, im.start())
+        tag_ctx = content[max(0, tag_start):im.start()].lower() if tag_start != -1 else ""
+        css_blocks.append((tag_ctx, im.group(2)))
+
+    for selector_ctx, decls in css_blocks:
+        if any(k in selector_ctx for k in exempt_kw) or exempt_token_re.search(selector_ctx):
+            continue
+        active_floor = table_floor if table_re.search(selector_ctx) else body_floor
+        for m in re.finditer(r"font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*px", decls, re.IGNORECASE):
+            px = float(m.group(1))
+            if px < active_floor:
+                short_sel = re.sub(r"\s+", " ", selector_ctx)[-50:].strip()
+                p0.append(
+                    f"[P0 TINY_FONT] HTML ({canvas_label}) font-size: {px:.1f}px < {active_floor:.0f}px near '{short_sel}'. "
+                    "Do NOT shrink font size! Trim copy or add another slide."
+                )
+        for m in re.finditer(r"font-size\s*:\s*var\(\s*(--[a-zA-Z0-9_-]+)(?:\s*,\s*([^)]+))?\s*\)", decls, re.IGNORECASE):
+            var_name = m.group(1).lower()
+            if any(k in var_name for k in exempt_kw):
+                continue
+            if var_name in css_vars and css_vars[var_name] < active_floor:
+                p0.append(
+                    f"[P0 TINY_FONT] HTML ({canvas_label}) font-size: var({var_name})={css_vars[var_name]:.1f}px < {active_floor:.0f}px. "
+                    "Do NOT shrink font size! Trim copy or add another slide."
+                )
+            elif var_name not in css_vars and m.group(2):
+                fb_m = re.match(r"([0-9]+(?:\.[0-9]+)?)\s*px", m.group(2).strip(), re.IGNORECASE)
+                if fb_m and float(fb_m.group(1)) < active_floor:
+                    p0.append(
+                        f"[P0 TINY_FONT] HTML ({canvas_label}) font-size fallback: {float(fb_m.group(1)):.1f}px < {active_floor:.0f}px. "
+                        "Do NOT shrink font size! Trim copy or add another slide."
+                    )
+
+    visible = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", content, flags=re.IGNORECASE | re.DOTALL)
+    visible = re.sub(r"<[^>]+>", " ", visible)
+    for ph in _find_placeholders(visible):
+        p0.append(f"[P0 PLACEHOLDER] HTML visible text contains '{ph}'.")
+    for us in _find_raw_underscores(visible):
+        p0.append(f"[P0 RAW_UNDERSCORE] HTML visible text contains raw '{us}'. Use <sub>/<sup> or KaTeX/SVG.")
+
+    return p0, p1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Deterministic P0/P1 linter for PPTX/HTML slide decks.")
+    parser.add_argument("deck", type=Path, help="Path to .pptx or .html file")
+    parser.add_argument("--allow-notes", action="store_true", help="Allow Speaker Notes when explicitly requested")
+    args = parser.parse_args()
+
+    if not args.deck.exists():
+        print(f"[ERROR] File not found: {args.deck}", file=sys.stderr)
+        return 2
+
+    suffix = args.deck.suffix.lower()
+    if suffix == ".pptx":
+        p0, p1 = lint_pptx(args.deck, allow_notes=args.allow_notes)
+    elif suffix in (".html", ".htm"):
+        p0, p1 = lint_html(args.deck)
+    else:
+        print(f"[ERROR] Unsupported format: {suffix}. Expected .pptx or .html", file=sys.stderr)
+        return 2
+
+    print(f"=== LINT REPORT: {args.deck.name} ===")
+    for item in p0:
+        print(item)
+    for item in p1:
+        print(item)
+
+    if p0:
+        print(f"\nRESULT: FAIL ({len(p0)} P0 blocking defects, {len(p1)} P1 warnings). Delivery BLOCKED until all P0 defects are fixed.")
+        return 1
+
+    print(f"\nRESULT: PASS (0 P0 blocking defects, {len(p1)} P1 warnings). Safe to proceed to rendered PNG visual inspection.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

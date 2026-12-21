@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+preview/
+*.pptx
+*.pdf
+*.png
+.DS_Store
+Thumbs.db
+node_modules/
+.venv/
