@@ -31,9 +31,10 @@ def _add_footer(slide, text):
     add_footer(shape.text_frame.paragraphs[0], text)
 
 
-def build_demo() -> tuple[Path, str]:
+def build_demo(write_receipt: bool = False) -> tuple[Path, str]:
     examples_dir = Path(__file__).resolve().parent
     deck_path = examples_dir / "demo.pptx"
+    plan_path = examples_dir / "sample_deck_plan.md"
     receipt_path = examples_dir / "DEMO_LINT_RECEIPT.txt"
 
     prs = Presentation()
@@ -69,20 +70,26 @@ def build_demo() -> tuple[Path, str]:
     prs.save(deck_path)
     command = shutil.which("ppt-lint")
     if command:
-        lint_command = [command, str(deck_path)]
+        lint_command = [command, str(deck_path), "--plan", str(plan_path)]
     else:
-        lint_command = [sys.executable, str(ROOT / "scripts" / "lint_deck.py"), str(deck_path)]
+        lint_command = [sys.executable, str(ROOT / "scripts" / "lint_deck.py"), str(deck_path), "--plan", str(plan_path)]
     result = subprocess.run(lint_command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False)
     receipt = result.stdout
     if result.stderr:
         receipt += result.stderr
-    receipt_path.write_text(receipt, encoding="utf-8")
+    if write_receipt:
+        receipt_path.write_text(receipt, encoding="utf-8")
     if result.returncode != 0 or "RESULT: PASS" not in receipt:
-        raise RuntimeError(f"Demo lint failed. See {receipt_path}")
+        raise RuntimeError(f"Demo lint failed:\n{receipt}")
     return deck_path, receipt
 
 
 if __name__ == "__main__":
-    deck, lint_receipt = build_demo()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Build and lint the 3-slide demo deck.")
+    parser.add_argument("--write-receipt", action="store_true", help="Overwrite examples/DEMO_LINT_RECEIPT.txt")
+    args = parser.parse_args()
+    deck, lint_receipt = build_demo(write_receipt=args.write_receipt)
     print(f"Built {deck}")
     print(lint_receipt, end="")

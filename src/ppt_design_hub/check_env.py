@@ -32,6 +32,7 @@ def _skill_roots() -> list[Path]:
         roots.append(Path(configured).expanduser())
     if sys.platform == "win32":
         roots.extend((Path(r"D:\Antigravity\skills"), Path(r"D:\Antigravity\skill"), Path(r"D:\Codex\skills")))
+    roots.extend((Path.home() / ".gemini/config/skills", Path.home() / ".codex/skills"))
     return list(dict.fromkeys(root for root in roots if root.exists()))
 
 
@@ -109,8 +110,8 @@ def inspect_environment() -> dict[str, Any]:
         degradations.append("PDF 质检不可用，预览 PDF 转逐页 PNG 需要安装 preview 可选依赖。")
     if not tools["soffice"] and not tools["PowerPoint COM"]:
         degradations.append("PPTX 无法转换为 PDF，安装 LibreOffice 或在 Windows 安装 PowerPoint 与 pywin32。")
-    elif not tools["pdftoppm"]:
-        degradations.append("LibreOffice/PowerPoint 可生成 PDF，逐页 PNG 转换需要安装 Poppler pdftoppm。")
+    elif not tools["pdftoppm"] and not dependencies["pymupdf"]:
+        degradations.append("LibreOffice/PowerPoint 可生成 PDF，逐页 PNG 转换需要安装 Poppler pdftoppm 或 pymupdf。")
     if not dependencies["matplotlib"]:
         degradations.append("生成侧图表主题与公式 PNG 不可用，安装 plot 可选依赖。")
     if sys.platform in {"darwin", "linux", "linux2"} and not microsoft_yahei:

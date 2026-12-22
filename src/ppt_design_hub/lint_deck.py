@@ -98,7 +98,7 @@ NON_WINDOWS_FONTS = (
     "source han serif",
 )
 
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.1.1"
 SUPPORTED_PROFILES = ("academic", "business", "en", "relaxed", "yu-apple", "ppt-master")
 P0_RULES = {
     "OUT_OF_BOUNDS", "DEFAULT_SHADOW", "PLACEHOLDER", "RAW_UNDERSCORE", "UNICODE_SUBSUP",
