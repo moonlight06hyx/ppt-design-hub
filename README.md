@@ -6,6 +6,10 @@
 
 兼容支持 Agent Skills 标准的客户端：Google Antigravity、Gemini CLI、Claude Code、Codex CLI、Cursor 等。
 
+![ppt-design-hub v1.1.1 Before/After QA Demo](docs/before-after-demo.png)
+
+> 完整更新说明见 **[Releases · `v1.1.1`](https://github.com/moonlight06hyx/ppt-design-hub/releases/tag/v1.1.1)**（涵盖 PR #1 P0 加固、PR #2 `--fix`/`lint_pdf`/图表审计、PR #3 包隔离与 `ppt-check-env` 及 `v1.1.1` 抛光修复）。
+
 ---
 
 ## 核心特性
