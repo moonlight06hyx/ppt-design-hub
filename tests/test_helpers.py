@@ -2,11 +2,12 @@ import sys
 from pathlib import Path
 
 from lxml import etree
+import pytest
 from pptx import Presentation
 from pptx.oxml.ns import qn
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-from pptx_helpers import _set_run_font, add_rich_runs, strip_shadow
+from pptx_helpers import _set_run_font, add_rich_runs, apply_mpl_theme, audit_and_save_fig, render_formula_png, strip_shadow
 
 
 def test_set_run_font_keeps_rpr_order_with_hyperlink():
@@ -41,4 +42,24 @@ def test_add_rich_runs_emits_baseline_sub_and_sup_runs():
     baselines = [run._r.get_or_add_rPr().get("baseline") for run in paragraph.runs]
     assert "-25000" in baselines
     assert "30000" in baselines
+
+
+def test_audit_and_save_fig_writes_chart_metadata(tmp_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots()
+    ax.bar([0, 1], [1, 2])
+    output = tmp_path / "intermediate" / "charts" / "demo.png"
+    warnings = audit_and_save_fig(fig, output, meta={"metric": "accuracy", "source": "measured"})
+    plt.close(fig)
+    assert output.exists()
+    assert (output.parent / "demo.meta.json").exists()
+    assert isinstance(warnings, list)
+
+
+def test_mpl_theme_and_formula_fallback(tmp_path):
+    apply_mpl_theme()
+    with pytest.raises(RuntimeError, match="Formula rendering failed"):
+        render_formula_png(r"\\begin{cases}x\\end{cases}", tmp_path / "formula.png")
 

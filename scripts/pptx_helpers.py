@@ -9,6 +9,8 @@ assertions so tiny text cannot sneak in under layout pressure.
 from __future__ import annotations
 
 import re
+import json
+import warnings
 from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
@@ -305,7 +307,19 @@ def apply_mpl_theme(
 ) -> None:
     """Configure matplotlib so charts inherit the deck palette and clean editorial spines."""
     import matplotlib as mpl
+    from matplotlib import font_manager
     from cycler import cycler
+
+    detected = []
+    for candidate in font_families:
+        try:
+            resolved = font_manager.findfont(candidate, fallback_to_default=False)
+        except Exception:
+            continue
+        if resolved and Path(resolved).exists():
+            detected.append(candidate)
+    if detected:
+        font_families = tuple(dict.fromkeys(detected + list(font_families)))
 
     mpl.rcParams.update(
         {
@@ -349,18 +363,83 @@ def render_formula_png(
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    fig = plt.figure(figsize=(0.01, 0.01), dpi=dpi)
-    fig.patch.set_alpha(0.0)
-    text = fig.text(0, 0, expr, fontsize=fontsize, color=color)
-    fig.canvas.draw()
-    bbox = text.get_window_extent(renderer=fig.canvas.get_renderer())
-    width_in = max(bbox.width / fig.dpi, 0.2) * 1.08
-    height_in = max(bbox.height / fig.dpi, 0.2) * 1.25
-    plt.close(fig)
+    fig = None
+    fig2 = None
+    try:
+        fig = plt.figure(figsize=(0.01, 0.01), dpi=dpi)
+        fig.patch.set_alpha(0.0)
+        text = fig.text(0, 0, expr, fontsize=fontsize, color=color)
+        fig.canvas.draw()
+        bbox = text.get_window_extent(renderer=fig.canvas.get_renderer())
+        width_in = max(bbox.width / fig.dpi, 0.2) * 1.08
+        height_in = max(bbox.height / fig.dpi, 0.2) * 1.25
+        plt.close(fig)
+        fig = None
 
-    fig2 = plt.figure(figsize=(width_in, height_in), dpi=dpi)
-    fig2.patch.set_alpha(0.0)
-    fig2.text(0.5, 0.5, expr, fontsize=fontsize, color=color, ha="center", va="center")
-    fig2.savefig(out, transparent=True, dpi=dpi, bbox_inches="tight", pad_inches=0.04)
-    plt.close(fig2)
-    return out
+        fig2 = plt.figure(figsize=(width_in, height_in), dpi=dpi)
+        fig2.patch.set_alpha(0.0)
+        fig2.text(0.5, 0.5, expr, fontsize=fontsize, color=color, ha="center", va="center")
+        fig2.savefig(out, transparent=True, dpi=dpi, bbox_inches="tight", pad_inches=0.04)
+        return out
+    except Exception as exc:
+        raise RuntimeError(f"Formula rendering failed for {latex_expr!r}. Use a supported matplotlib mathtext expression.") from exc
+    finally:
+        if fig is not None:
+            plt.close(fig)
+        if fig2 is not None:
+            plt.close(fig2)
+
+
+def audit_and_save_fig(
+    fig,
+    out_path: str | Path,
+    allow_broken_axis: bool = False,
+    is_bar: Optional[bool] = None,
+    meta: Optional[dict] = None,
+) -> list[str]:
+    """Audit a matplotlib figure, save it, and write optional chart metadata."""
+    warnings_found: list[str] = []
+    axes = list(getattr(fig, "axes", []))
+    for ax in axes:
+        containers = list(getattr(ax, "containers", []))
+        bar_containers = [container for container in containers if container.__class__.__name__ == "BarContainer"]
+        if is_bar is True:
+            bar_containers = containers
+        if bar_containers and not allow_broken_axis and ax.get_xscale() != "log" and ax.get_yscale() != "log":
+            horizontal = any(getattr(patch, "get_width", lambda: 0)() > getattr(patch, "get_height", lambda: 0)() for container in bar_containers for patch in container.patches)
+            lower, upper = ax.get_xlim() if horizontal else ax.get_ylim()
+            if lower > 0 or upper < 0:
+                warnings_found.append("[P1 CHART_ZERO_BASELINE] Bar chart axis does not include zero.")
+    try:
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        width, height = fig.canvas.get_width_height()
+        texts = [text for ax in axes for text in ax.texts if text.get_visible() and text.get_text().strip()]
+        for index, first in enumerate(texts):
+            first_box = first.get_window_extent(renderer=renderer)
+            if first_box.x0 < 0 or first_box.y0 < 0 or first_box.x1 > width or first_box.y1 > height:
+                warnings_found.append("[P1 CHART_TEXT_OUT_OF_BOUNDS] Chart text exceeds the canvas.")
+            for second in texts[index + 1:]:
+                second_box = second.get_window_extent(renderer=renderer)
+                overlap = max(0, min(first_box.x1, second_box.x1) - max(first_box.x0, second_box.x0)) * max(0, min(first_box.y1, second_box.y1) - max(first_box.y0, second_box.y0))
+                smaller = max(1.0, min(first_box.width * first_box.height, second_box.width * second_box.height))
+                if overlap / smaller > 0.10:
+                    warnings_found.append("[P1 CHART_TEXT_COLLISION] Chart text boxes overlap.")
+    except Exception as exc:
+        warnings_found.append(f"[P1 CHART_AUDIT_ERROR] {exc}")
+    chinese = any("\u4e00" <= char <= "\u9fff" for ax in axes for text in ax.texts for char in text.get_text())
+    if chinese:
+        families = [text.get_fontproperties().get_name() for ax in axes for text in ax.texts]
+        if families and all("dejavu" in family.lower() for family in families):
+            warnings_found.append("[P1 CJK_FONT_FALLBACK] Chinese chart text resolved to DejaVu Sans.")
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, transparent=True, dpi=fig.dpi if hasattr(fig, "dpi") else 300, bbox_inches="tight")
+    metadata = meta or {}
+    if metadata:
+        meta_path = out.parent / f"{out.stem}.meta.json"
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    for warning in warnings_found:
+        warnings.warn(warning, RuntimeWarning, stacklevel=2)
+    return warnings_found

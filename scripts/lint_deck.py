@@ -12,12 +12,17 @@ cannot be glossed over.
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import io
+import json
 import math
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from lxml import etree
 
 BODY_PT_FLOOR = 13.5
 TABLE_PT_FLOOR = 12.0
@@ -93,9 +98,70 @@ NON_WINDOWS_FONTS = (
     "source han serif",
 )
 
+TOOL_VERSION = "0.2.0"
+SUPPORTED_PROFILES = ("academic", "business", "en", "relaxed", "yu-apple", "ppt-master")
+P0_RULES = {
+    "OUT_OF_BOUNDS", "DEFAULT_SHADOW", "PLACEHOLDER", "RAW_UNDERSCORE", "UNICODE_SUBSUP",
+    "NON_WINDOWS_FONT", "TINY_FONT", "LOW_CONTRAST", "TEXT_COLLISION", "SPEAKER_NOTES",
+    "PAGE_NUM_MISMATCH", "FOOTER_STUFFING", "BADGE_ORPHAN_WRAP", "IMAGE_DISTORTION",
+    "PLAN_PARSE_ERROR", "PDF_BLANK_PAGE", "PDF_ASPECT_RATIO",
+}
+
 
 def _strip_urls(text: str) -> str:
     return URL_RE.sub("", text)
+
+
+def _load_toml_config(path: Optional[Path]) -> Dict[str, Any]:
+    if path is None:
+        return {}
+    try:
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib  # type: ignore
+        with path.open("rb") as handle:
+            return tomllib.load(handle)
+    except Exception as exc:
+        raise ValueError(f"CONFIG_PARSE_ERROR: {exc}") from exc
+
+
+def _parse_ignore_rules(raw: Optional[str], config: Dict[str, Any]) -> Set[str]:
+    values: List[str] = []
+    if raw:
+        values.extend(raw.split(","))
+    configured = config.get("ignore", [])
+    if isinstance(configured, str):
+        values.extend(configured.split(","))
+    elif isinstance(configured, list):
+        values.extend(str(value) for value in configured)
+    rules = {value.strip().upper().removeprefix("P0 ").removeprefix("P1 ") for value in values if value.strip()}
+    forbidden = sorted(rule for rule in rules if rule in P0_RULES)
+    if forbidden:
+        raise ValueError(f"P0 rules cannot be ignored: {', '.join(forbidden)}")
+    return rules
+
+
+def _issue_record(item: str) -> Dict[str, Any]:
+    match = re.match(r"\[(P[01])\s+([^\]]+)\]\s*(.*)", item)
+    severity = match.group(1) if match else "P1"
+    rule = match.group(2) if match else "UNKNOWN"
+    message = match.group(3) if match else item
+    slide_match = re.search(r"\bSlide\s+(\d+)", message)
+    shape_match = re.search(r"shape ['\"]([^'\"]+)['\"]", message)
+    return {
+        "severity": severity,
+        "rule": rule,
+        "slide": int(slide_match.group(1)) if slide_match else None,
+        "shape_name": shape_match.group(1) if shape_match else None,
+        "shape_id": None,
+        "message": message,
+        "suggested_action": message.split(". ", 1)[1] if ". " in message else "Review the reported object.",
+    }
+
+
+def _filter_issues(items: List[str], ignored: Set[str]) -> List[str]:
+    return [item for item in items if _issue_record(item)["rule"].upper() not in ignored]
 
 
 def _find_placeholders(text: str) -> List[str]:
@@ -898,7 +964,239 @@ def _collect_background_candidates(slide):
     return candidates
 
 
-def lint_pptx(path: Path, allow_notes: bool = False) -> Tuple[List[str], List[str]]:
+PLAN_COLUMNS = ("slide", "role", "title", "layout_pattern", "visual_carrier")
+
+
+def _parse_deck_plan(path: Path) -> Tuple[List[Dict[str, str]], List[str]]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    table_lines = [line.strip() for line in lines if line.strip().startswith("|")]
+    if len(table_lines) < 2:
+        return [], ["[P0 PLAN_PARSE_ERROR] deck_plan.md must contain a Markdown table with five required columns."]
+    header = [cell.strip().lower() for cell in table_lines[0].strip("|").split("|")]
+    if tuple(header) != PLAN_COLUMNS:
+        return [], [f"[P0 PLAN_PARSE_ERROR] Required columns are {', '.join(PLAN_COLUMNS)}."]
+    if not all(set(cell.strip("-:").strip()) == set() for cell in table_lines[1].strip("|").split("|")):
+        return [], ["[P0 PLAN_PARSE_ERROR] The second table row must be the Markdown separator row."]
+    rows: List[Dict[str, str]] = []
+    for line in table_lines[2:]:
+        values = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(values) != len(PLAN_COLUMNS) or any(not value for value in values):
+            return [], ["[P0 PLAN_PARSE_ERROR] Every plan row must provide all five columns."]
+        rows.append(dict(zip(PLAN_COLUMNS, values)))
+    return rows, []
+
+
+def _plan_issues(path: Path, total_slides: int) -> List[str]:
+    rows, errors = _parse_deck_plan(path)
+    if errors:
+        return errors
+    issues: List[str] = []
+    if len(rows) != total_slides:
+        issues.append(f"[P1 PLAN_PAGE_COUNT] deck_plan.md contains {len(rows)} rows but the deck has {total_slides} slides.")
+    previous_layout = None
+    for row in rows:
+        if previous_layout and row["layout_pattern"] == previous_layout and row["role"].lower() not in {"cover", "closing"}:
+            issues.append(
+                f"[P1 PLAN_LAYOUT_REPEAT] Slide {row['slide']}: adjacent content pages repeat layout_pattern '{row['layout_pattern']}'."
+            )
+        previous_layout = row["layout_pattern"]
+        if QUESTION_TITLE_RE.search(row["title"]):
+            issues.append(f"[P1 PLAN_QUESTION_TITLE] Slide {row['slide']}: plan title '{row['title']}' is phrased as a question.")
+    return issues
+
+
+def _wall_of_text_issues(texts: List[Tuple[int, str]], threshold: int = 140) -> List[str]:
+    issues: List[str] = []
+    for slide, text in texts:
+        plain = re.sub(r"\s+", "", text)
+        if len(plain) > threshold or text.count("\n") >= 4:
+            issues.append(f"[P1 WALL_OF_TEXT] Slide {slide}:正文密度 {len(plain)} 字符超过 {threshold}，请拆分内容。")
+    return issues
+
+
+def _citation_numbers(text: str) -> Set[int]:
+    code_free = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    found: Set[int] = set()
+    for match in re.finditer(r"\[([^\]]+)\]", code_free):
+        token = match.group(1).strip()
+        if re.search(r"^(图|表)\s*\d+$", token, re.IGNORECASE):
+            continue
+        if re.match(r"^\d{3,}$", token):
+            continue
+        numbers = re.findall(r"\d+", token)
+        if numbers and not token.startswith("0"):
+            found.update(int(number) for number in numbers)
+    return found
+
+
+def _citation_issues(slide_texts: List[Tuple[int, str]]) -> List[str]:
+    reference_numbers: Set[int] = set()
+    body_numbers: Set[int] = set()
+    for _, text in slide_texts:
+        if re.search(r"参考文献|references", text, re.IGNORECASE):
+            reference_numbers.update(_citation_numbers(text))
+        else:
+            body_numbers.update(_citation_numbers(text))
+    missing = sorted(body_numbers - reference_numbers) if reference_numbers else []
+    return [f"[P1 CITATION_MISMATCH] Missing reference entries for citation numbers {missing}." for _ in [0] if missing]
+
+
+def _chart_data_issues(slide_texts: List[Tuple[int, str]], meta_dir: Optional[Path]) -> List[str]:
+    if meta_dir is None or not meta_dir.exists():
+        return []
+    issues: List[str] = []
+    for meta_path in sorted(meta_dir.glob("*.meta.json")):
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        metric = data.get("metric") or data.get("name")
+        expected = data.get("max", data.get("maximum", data.get("value")))
+        if not isinstance(metric, str) or not isinstance(expected, (int, float)):
+            continue
+        for slide, text in slide_texts:
+            if metric.lower() not in text.lower():
+                continue
+            numbers = [float(value) for value in re.findall(r"(?<![A-Za-z])[+-]?\d+(?:\.\d+)?", text)]
+            if numbers and all(abs(number - float(expected)) > max(1.0, abs(float(expected)) * 0.05) for number in numbers):
+                issues.append(f"[P1 CHART_DATA_CONFLICT] Slide {slide}: metric '{metric}' conflicts with chart metadata value {expected}.")
+    return issues
+
+
+def _slide_texts(prs) -> List[Tuple[int, str]]:
+    from pptx.oxml.ns import qn
+
+    result = []
+    for index, slide in enumerate(prs.slides, start=1):
+        parts = []
+        for shape in slide.shapes:
+            if getattr(shape, "has_chart", False) or shape.has_table:
+                continue
+            if shape.has_text_frame and not shape._element.find(".//" + qn("m:oMath")):
+                parts.append(shape.text_frame.text)
+        result.append((index, "\n".join(parts)))
+    return result
+
+
+def _fix_unicode_in_paragraph(paragraph) -> bool:
+    from pptx.oxml.ns import qn
+
+    mapping = {
+        "⁻": "-", "⁺": "+", "⁽": "(", "⁾": ")",
+        "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+        "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4", "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9",
+        "₊": "+", "₋": "-", "₍": "(", "₎": ")", "ₓ": "x", "ₙ": "n",
+    }
+    changed = False
+    for run in list(paragraph._p.findall(qn("a:r"))):
+        text_node = run.find(qn("a:t"))
+        if text_node is None or not _find_unicode_subsup(text_node.text or ""):
+            continue
+        text = text_node.text or ""
+        index = paragraph._p.index(run)
+        paragraph._p.remove(run)
+        for char in text:
+            new_run = etree.Element(qn("a:r"))
+            rpr = run.find(qn("a:rPr"))
+            if rpr is not None:
+                new_run.append(copy.deepcopy(rpr))
+            new_t = etree.SubElement(new_run, qn("a:t"))
+            new_t.text = mapping.get(char, char)
+            if char in mapping and ord(char) >= 0x2070:
+                new_run.find(qn("a:rPr"))
+                new_rpr = new_run.find(qn("a:rPr"))
+                if new_rpr is None:
+                    new_rpr = etree.Element(qn("a:rPr"))
+                    new_run.insert(0, new_rpr)
+                new_rpr.set("baseline", "30000" if 0x2070 <= ord(char) <= 0x207F else "-25000")
+            if text.startswith(char) or text.endswith(char):
+                if char.isspace():
+                    new_t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            paragraph._p.insert(index, new_run)
+            index += 1
+        changed = True
+    return changed
+
+
+def _fix_pptx(path: Path, allow_notes: bool, in_place: bool) -> Tuple[Path, List[str], List[str]]:
+    from pptx import Presentation
+    from pptx.oxml.ns import qn
+
+    prs = Presentation(str(path))
+    affected: List[str] = []
+
+    def visit(shape):
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            for child in shape.shapes:
+                visit(child)
+            return
+        element = shape._element
+        style = element.find(qn("p:style"))
+        if style is not None:
+            effect_ref = style.find(qn("a:effectRef"))
+            if effect_ref is not None and effect_ref.get("idx", "0") not in {"0", ""}:
+                effect_ref.set("idx", "0")
+                affected.append(f"{shape.name}: DEFAULT_SHADOW")
+        sp_pr = element.find(qn("p:spPr"))
+        if sp_pr is not None:
+            effect_lst = sp_pr.find(qn("a:effectLst"))
+            if effect_lst is not None:
+                for shadow in list(effect_lst.findall(qn("a:outerShdw"))):
+                    alphas = [int(a.get("val", "100000")) for a in shadow.iter(qn("a:alpha")) if a.get("val", "").isdigit()]
+                    if not alphas or min(alphas) > 15000:
+                        effect_lst.remove(shadow)
+                        affected.append(f"{shape.name}: outerShdw")
+        if shape.has_text_frame:
+            for paragraph in shape.text_frame.paragraphs:
+                if _fix_unicode_in_paragraph(paragraph):
+                    affected.append(f"{shape.name}: UNICODE_SUBSUP")
+                for run in paragraph.runs:
+                    replace_font = any(_is_non_windows_font(owner.name) for owner in (run.font, paragraph.font))
+                    for owner in (run.font, paragraph.font):
+                        if _is_non_windows_font(owner.name):
+                            owner.name = "Microsoft YaHei"
+                            affected.append(f"{shape.name}: NON_WINDOWS_FONT")
+                    rpr = run._r.get_or_add_rPr()
+                    nodes = [rpr.find(qn(tag)) for tag in ("a:latin", "a:ea", "a:cs")]
+                    replace_font = replace_font or any(node is not None and _is_non_windows_font(node.get("typeface")) for node in nodes)
+                    if replace_font:
+                        for tag, node in zip(("a:latin", "a:ea", "a:cs"), nodes):
+                            if node is None:
+                                node = etree.Element(qn(tag))
+                                after_tags = {qn(name) for name in ("a:sym", "a:hlinkClick", "a:hlinkMouseOver", "a:rtl", "a:extLst")}
+                                insert_at = len(rpr)
+                                for position, child in enumerate(rpr):
+                                    if child.tag in after_tags:
+                                        insert_at = position
+                                        break
+                                rpr.insert(insert_at, node)
+                            node.set("typeface", "Microsoft YaHei")
+                        affected.append(f"{shape.name}: NON_WINDOWS_FONT")
+
+    for index, slide in enumerate(prs.slides, start=1):
+        if not allow_notes and slide.has_notes_slide:
+            try:
+                slide.notes_slide.notes_text_frame.clear()
+                affected.append(f"Slide {index}: SPEAKER_NOTES")
+            except Exception:
+                pass
+        for shape in slide.shapes:
+            visit(shape)
+    output = path if in_place else path.with_name(f"{path.stem}_fixed{path.suffix}")
+    prs.save(str(output))
+    p0, p1 = lint_pptx(output, allow_notes=allow_notes)
+    return output, p0, p1
+
+
+def lint_pptx(
+    path: Path,
+    allow_notes: bool = False,
+    profile: str = "academic",
+    plan: Optional[Path] = None,
+    charts_meta_dir: Optional[Path] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[str], List[str]]:
     from pptx import Presentation
 
     prs = Presentation(str(path))
@@ -1039,6 +1337,20 @@ def lint_pptx(path: Path, allow_notes: bool = False) -> Tuple[List[str], List[st
             "Trim repetitive disclaimers and state only necessary experimental conditions plainly (anti-defensive-writing / humanizer-zh)."
         )
 
+    slide_texts = _slide_texts(prs)
+    thresholds = (config or {}).get("thresholds", {})
+    wall_threshold = int(thresholds.get("wall_of_text", 260 if profile in {"relaxed", "yu-apple"} else 140))
+    wall_texts = [
+        (slide, text) for slide, text in slide_texts
+        if slide > 1 and not re.search(r"参考文献|references", text, re.IGNORECASE) and text.strip()
+    ]
+    p1.extend(_wall_of_text_issues(wall_texts, wall_threshold))
+    p1.extend(_citation_issues(slide_texts))
+    p1.extend(_chart_data_issues(slide_texts, charts_meta_dir))
+    if plan is not None:
+        plan_p = _plan_issues(plan, total_slides)
+        p0.extend(item for item in plan_p if item.startswith("[P0"))
+        p1.extend(item for item in plan_p if item.startswith("[P1"))
     return p0, p1
 
 
@@ -1103,7 +1415,12 @@ def _css_px(value: str, css_vars: Dict[str, float]) -> Optional[float]:
     return number * (96.0 / 72.0) if unit == "pt" else number * 16.0 if unit in ("rem", "em") else number
 
 
-def lint_html(path: Path) -> Tuple[List[str], List[str]]:
+def lint_html(
+    path: Path,
+    profile: str = "academic",
+    charts_meta_dir: Optional[Path] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[str], List[str]]:
     content = path.read_text(encoding="utf-8", errors="ignore")
     p0: List[str] = []
     p1: List[str] = []
@@ -1189,39 +1506,192 @@ def lint_html(path: Path) -> Tuple[List[str], List[str]]:
     if decorative_dots >= 10:
         p1.append(f"[P1 DOT_SPAM] HTML uses {decorative_dots} decorative middle-dot separators.")
 
+    thresholds = (config or {}).get("thresholds", {})
+    wall_threshold = int(thresholds.get("wall_of_text", 260 if profile in {"relaxed", "yu-apple"} else 140))
+    p1.extend(_wall_of_text_issues([(1, visible)], wall_threshold))
+    p1.extend(_citation_issues([(1, visible)]))
+    p1.extend(_chart_data_issues([(1, visible)], charts_meta_dir))
+
+    return p0, p1
+
+
+def lint_pdf(
+    path: Path,
+    plan: Optional[Path] = None,
+    profile: str = "academic",
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[str], List[str]]:
+    try:
+        try:
+            import pymupdf as fitz  # type: ignore
+        except ImportError:
+            import fitz  # type: ignore
+    except ImportError:
+        return ["[P0 PDF_DEPENDENCY] PyMuPDF is required for PDF linting. Install pymupdf."], []
+
+    p0: List[str] = []
+    p1: List[str] = []
+    file_size = path.stat().st_size
+    with fitz.open(str(path)) as doc:
+        if plan is not None:
+            plan_p = _plan_issues(plan, len(doc))
+            p0.extend(item for item in plan_p if item.startswith("[P0"))
+            p1.extend(item for item in plan_p if item.startswith("[P1"))
+        total_images = 0
+        for index, page in enumerate(doc, start=1):
+            width, height = float(page.rect.width), float(page.rect.height)
+            ratio = width / height if height else 0.0
+            if abs(ratio / (16 / 9) - 1.0) > 0.02:
+                p0.append(f"[P0 PDF_ASPECT_RATIO] Page {index}: aspect ratio {ratio:.4f} is outside the 16:9 tolerance.")
+            text = page.get_text("text").strip()
+            images = page.get_images(full=True)
+            drawings = page.get_drawings()
+            total_images += len(images)
+            if len(text) < 4 and len(images) == 0 and len(drawings) == 0:
+                p0.append(f"[P0 PDF_BLANK_PAGE] Page {index}: page contains almost no text or drawing objects.")
+            if not text and len(images) == 1:
+                rects = page.get_image_rects(images[0][0])
+                if rects and max((rect.get_area() for rect in rects), default=0) >= page.rect.get_area() * 0.90:
+                    p1.append(f"[P1 PDF_RASTERIZED_PAGE] Page {index}: full-page raster image has no extractable text.")
+            try:
+                blocks = page.get_text("dict").get("blocks", [])
+                for block in blocks:
+                    for line in block.get("lines", []):
+                        for span in line.get("spans", []):
+                            span_text = span.get("text", "").strip()
+                            if not span_text:
+                                continue
+                            x0, y0, x1, y1 = span.get("bbox", (0, 0, 0, 0))
+                            in_footer = y0 >= height * FOOTER_ZONE_RATIO and len(span_text) <= FOOTER_MAX_CHARS
+                            in_header = y1 <= height * TOP_MARGIN_RATIO and len(span_text) <= 18
+                            norm_pt = float(span.get("size", 0.0)) * (540.0 / height) if height else 0.0
+                            if norm_pt < BODY_PT_FLOOR and not (in_footer or in_header):
+                                p0.append(f"[P0 TINY_FONT] PDF page {index}: normalized font size {norm_pt:.1f} pt is below {BODY_PT_FLOOR} pt.")
+            except Exception:
+                pass
+            for image in images:
+                try:
+                    xref = image[0]
+                    extracted = doc.extract_image(xref)
+                    pixel_w, pixel_h = extracted.get("width", 0), extracted.get("height", 0)
+                    rects = page.get_image_rects(xref)
+                    for rect in rects:
+                        dpi = min(pixel_w / (rect.width / 72.0), pixel_h / (rect.height / 72.0)) if rect.width and rect.height else 0
+                        if dpi < 120:
+                            p1.append(f"[P1 LOW_RES_IMAGE] PDF page {index}: effective image DPI {dpi:.1f} < 120.")
+                except Exception:
+                    continue
+            try:
+                for font in page.get_fonts(full=True):
+                    font_xref = int(font[0])
+                    descriptor_ref = doc.xref_get_key(font_xref, "FontDescriptor")[1]
+                    descriptor_match = re.search(r"(\d+)\s+0\s+R", descriptor_ref or "")
+                    descriptor_xref = int(descriptor_match.group(1)) if descriptor_match else font_xref
+                    descriptor = doc.xref_object(descriptor_xref, compressed=False)
+                    if not re.search(r"/FontFile(?:2|3)?\b", descriptor):
+                        p1.append(f"[P1 PDF_FONT_NOT_EMBEDDED] Page {index}: font '{font[3]}' has no embedded font stream.")
+            except Exception:
+                pass
+    thresholds = (config or {}).get("thresholds", {})
+    max_bytes = int(thresholds.get("pdf_bloat_bytes", 30 * 1024 * 1024))
+    if file_size > max_bytes:
+        p1.append(f"[P1 PDF_BLOAT] PDF size {file_size} bytes exceeds {max_bytes} bytes.")
     return p0, p1
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Deterministic P0/P1 linter for PPTX/HTML slide decks.")
-    parser.add_argument("deck", type=Path, help="Path to .pptx or .html file")
+    parser.add_argument("deck", type=Path, help="Path to .pptx, .html, or .pdf file")
     parser.add_argument("--allow-notes", action="store_true", help="Allow Speaker Notes when explicitly requested")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON issues")
+    parser.add_argument("--p0-only", action="store_true", help="Display only P0 issues")
+    parser.add_argument("--max-issues", type=int, help="Display at most N issues")
+    parser.add_argument("--profile", choices=SUPPORTED_PROFILES, default="academic")
+    parser.add_argument("--config", type=Path, help="Optional lint.toml configuration")
+    parser.add_argument("--ignore", help="Comma-separated P1 rule names to suppress")
+    parser.add_argument("--plan", type=Path, help="deck_plan.md path")
+    parser.add_argument("--charts-meta-dir", type=Path, help="Chart metadata directory")
+    parser.add_argument("--fix", action="store_true", help="Apply the four low-side-effect PPTX repairs")
+    parser.add_argument("--in-place", action="store_true", help="With --fix, overwrite the input PPTX")
     args = parser.parse_args()
 
     if not args.deck.exists():
         print(f"[ERROR] File not found: {args.deck}", file=sys.stderr)
         return 2
 
-    suffix = args.deck.suffix.lower()
-    if suffix == ".pptx":
-        p0, p1 = lint_pptx(args.deck, allow_notes=args.allow_notes)
-    elif suffix in (".html", ".htm"):
-        p0, p1 = lint_html(args.deck)
-    else:
-        print(f"[ERROR] Unsupported format: {suffix}. Expected .pptx or .html", file=sys.stderr)
+    try:
+        config = _load_toml_config(args.config)
+        ignored = _parse_ignore_rules(args.ignore, config)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
 
-    print(f"=== LINT REPORT: {args.deck.name} ===")
-    for item in p0:
-        print(item)
-    for item in p1:
-        print(item)
+    suffix = args.deck.suffix.lower()
+    if args.in_place and not args.fix:
+        print("[ERROR] --in-place requires --fix", file=sys.stderr)
+        return 2
+    if args.fix:
+        if suffix != ".pptx":
+            print("[ERROR] --fix is supported only for .pptx", file=sys.stderr)
+            return 2
+        output_path, p0, p1 = _fix_pptx(args.deck, args.allow_notes, args.in_place)
+        print(f"Fixed deck written to: {output_path}")
+    elif suffix == ".pptx":
+        p0, p1 = lint_pptx(
+            args.deck,
+            allow_notes=args.allow_notes,
+            profile=args.profile,
+            plan=args.plan,
+            charts_meta_dir=args.charts_meta_dir,
+            config=config,
+        )
+    elif suffix in (".html", ".htm"):
+        p0, p1 = lint_html(args.deck, profile=args.profile, charts_meta_dir=args.charts_meta_dir, config=config)
+    elif suffix == ".pdf":
+        p0, p1 = lint_pdf(args.deck, plan=args.plan, profile=args.profile, config=config)
+    else:
+        print(f"[ERROR] Unsupported format: {suffix}. Expected .pptx, .html, or .pdf", file=sys.stderr)
+        return 2
+
+    p0 = _filter_issues(p0, ignored)
+    p1 = _filter_issues(p1, ignored)
+    display = p0 if args.p0_only else p0 + p1
+    hidden_count = 0
+    if args.max_issues is not None:
+        if args.max_issues < 0:
+            print("[ERROR] --max-issues must be non-negative", file=sys.stderr)
+            return 2
+        hidden_count = max(0, len(display) - args.max_issues)
+        display = display[:args.max_issues]
+
+    sha = hashlib.sha256(args.deck.read_bytes()).hexdigest()[:8]
+    result = "FAIL" if p0 else "PASS"
+    if args.json:
+        payload = {
+            "tool_version": TOOL_VERSION,
+            "deck": str(args.deck),
+            "sha256": sha,
+            "issues": [_issue_record(item) for item in display],
+            "p0_count": len(p0),
+            "p1_count": len(p1),
+            "hidden_count": hidden_count,
+            "result": result,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"=== LINT REPORT: {args.deck.name} ===")
+        for item in display:
+            print(item)
+        if hidden_count:
+            print(f"[INFO] {hidden_count} additional issues hidden by --max-issues.")
 
     if p0:
-        print(f"\nRESULT: FAIL ({len(p0)} P0 blocking defects, {len(p1)} P1 warnings). Delivery BLOCKED until all P0 defects are fixed.")
+        if not args.json:
+            print(f"\nRESULT: FAIL ({TOOL_VERSION}, sha256={sha}, {len(p0)} P0, {len(p1)} P1)")
         return 1
 
-    print(f"\nRESULT: PASS (0 P0 blocking defects, {len(p1)} P1 warnings). Safe to proceed to rendered PNG visual inspection.")
+    if not args.json:
+        print(f"\nRESULT: PASS ({TOOL_VERSION}, sha256={sha}, 0 P0, {len(p1)} P1)")
     return 0
 
 
