@@ -31,7 +31,7 @@ def test_json_profile_and_result_hash(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(lint_deck.sys, "argv", ["lint_deck.py", str(deck), "--json", "--profile", "ppt-master"])
     assert lint_deck.main() == 1
     payload = json.loads(capsys.readouterr().out)
-    assert payload["tool_version"] == "0.2.0"
+    assert payload["tool_version"] == "1.1.0"
     assert len(payload["sha256"]) == 8
     assert payload["issues"][0]["rule"] == "PLACEHOLDER"
 

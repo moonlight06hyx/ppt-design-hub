@@ -21,7 +21,7 @@ Never load or mix two primary slide-generation engines on the same deck. When op
 5. **Optional Auxiliary Helpers (Never Primary Engine):**
    - Invoke **`diagram-design`** when a slide needs a bespoke architectural schematic or infographic asset, then embed the rendered visual into the active primary engine. Pass the active deck's palette tokens (`paper`/`ink`/`accent`), use `--system-fonts` with `'Microsoft YaHei'` for Simplified Chinese offline portability, and explicitly run `export_svg.py` (or `export_png.py` if Playwright is installed).
    - Invoke **`humanizer-zh`** (Chinese) / **`stop-slop`** (English) to remove AI-template phrasing from slide titles, bullets, and conclusions—while preserving exact technical terms, formulas, and quantitative data (add **`anti-defensive-writing`** only for formal paper/defense narrative framing when appropriate, keeping scientific honesty intact).
-6. **Universal QA Gate:** Regardless of which engine builds the deck, every deliverable returns here for **`lint_deck.py` + rendered PNG inspection** before handoff.
+6. **Universal QA Gate:** Regardless of which engine builds the deck, every deliverable returns here for **`ppt-lint` + rendered PNG inspection** before handoff.
 
 ## Non-Negotiable Hard Gates
 
@@ -29,27 +29,35 @@ Never load or mix two primary slide-generation engines on the same deck. When op
 2. **Windows Font & Subscript Portability (Zero Mojibake):** Never use Linux-only CJK fonts (`Noto Sans CJK SC`, `Noto Serif CJK SC`, `WenQuanYi`) or raw Unicode subscript/superscript characters (`U+2070–U+209F`, e.g. `₆`, `₅`, `₃`, `₂`, `⁻`, `⁺`, `ₓ`) in `.pptx` text or tables—Windows PowerPoint's `Microsoft YaHei` lacks those glyphs and renders tofu boxes (`□□`). Always use `Microsoft YaHei` / `DengXian` / `Arial` and `add_rich_runs("Li_{6}PS_{5}Cl", ...)` (OOXML `<a:rPr baseline="-25000"/>` / `"30000"`).
 3. **No Speaker Notes by Default:** Do **NOT** populate PowerPoint Speaker Notes (`notes_slide`) unless the user explicitly requests speaker notes or a speech script. When text overflows a slide, **never** shrink font size or dump overflow into hidden Speaker Notes—instead, tighten the phrasing directly, split into two cleaner slides, or move extended derivations to a Backup Slide.
 4. **Cohesive Cover-to-Body Surface:** Keep Cover, Body, and Closing on the **same cohesive surface tone** (all clean light surfaces by default for academic/defense decks, or all dark only for full dark keynotes). Do not default to pitch-dark cover + pure-white body + pitch-dark closing sandwiches unless explicitly requested or dictated by a user template.
-5. **Machine Lint & Mandatory Receipt Before Delivery:** After every build, run `python scripts/lint_deck.py <deck.pptx|deck.html>` (use `python3` on Linux/macOS; on Windows prefer `python` if `python3` hits the Store stub; pass `--allow-notes` only if the user explicitly asked for speaker notes). Any `P0` failure exits with code `1` and **blocks delivery** until patched. Always report the exact `lint_deck.py` PASS line (`RESULT: PASS (0 P0, ...)`) in your final handoff so Stage 1 cannot be skipped silently.
+5. **Machine Lint & Mandatory Receipt Before Delivery:** Prefer `ppt-lint <deck.pptx|deck.html|deck.pdf>`. If it is unavailable, use `python "<SKILL_DIR>/scripts/lint_deck.py" <deck>`. Pass `--allow-notes` only when the user explicitly asked for speaker notes. Any P0 failure exits with code `1` and blocks delivery until patched. Retain and report the exact PASS receipt with tool version and the first eight SHA-256 characters.
 
 ## Modes
 
 - **Fast Mode** (`<= 7` slides, worked-problem decks, or user says "direct build"): Skip the 3-slide sample gate. Still write `deck_plan.md`, run `lint_deck.py`, and inspect rendered PNGs.
 - **Full Mode** (`8+` slides, formal defense, or high-stakes proposal): Confirm the `deck_plan.md` outline and/or 3 sample slides (cover, one core visual slide, one structured comparison/derivation slide) before building the full deck.
 
+## Diagram-Design v2.6 Style Gate
+
+Accept `.diagram-design` markers only in the form `profile: <slug>` or `profile: default`. A slug is valid only when `~/.diagram-design/profiles/<slug>.md` already exists. When no profile has been saved, provide explicit `paper`, `ink`, and `accent` values as `manual` tokens and run without interaction.
+
 ## Bundled Modules (Load Only What Applies)
+
+Apply these hard triggers. Read `references/companion-setup.md` only when `ppt-check-env` reports a missing capability. Activate `humanizer-zh` or `stop-slop` only when lint reports `AI_PROSE_PATTERN`. Read only the active engine's section in `references/visuals-and-balance.md`. Load any other reference only when its named workflow or rule applies.
 
 - `references/logic-and-prose.md` — Autonomous slide-count planning, Presenter-led vs. Self-reading density tracks, `deck_plan` anti-repetition contract, Ghost Deck flow, genre-matched titles, middle-dot restraint, and closing etiquette.
 - `references/visuals-and-balance.md` — Whole-deck surface cohesion, crisp primary-ink typography, Chinese academic defense visual grammar, Lieflat/BCG chart decluttering, Template-Adaptation Mode, and **separate** `.pptx` vs. HTML/PDF (`1280x720` & `1920x1080`) technical rules.
 - `references/audit-and-qa.md` — Two-stage binary Pass/Fail audit (`lint_deck.py` + `render_preview.py` visual review) and targeted-patch rebuild rules.
 - `references/companion-setup.md` — Agent-friendly setup guide pointing to official upstream MIT repositories when companion skills (`ppt-master`, `yu-apple`, `diagram-design`, `humanizer-zh`, `stop-slop`, `anti-defensive-writing`) are missing locally (ask user confirmation before installing).
-- `scripts/pptx_helpers.py` — Semantic typography role API (with runtime font-size & caption/footer length assertions), `strip_shadow()`, OOXML subscript/superscript parser, `style_academic_table()`, `apply_mpl_theme()`, and high-DPI transparent formula PNG renderer.
-- `scripts/lint_deck.py` — Deterministic CLI linter checking tiny fonts, Windows CJK font portability, raw Unicode sub/sup tofu risk, unwanted speaker notes, washed-out gray body text, dark-bookend background splits, wrapped text-box collisions, decorative ` · ` spam, rhetorical-question titles (`QUESTION_TITLE`), AI-prose clichés/translation-ese (`AI_PROSE_PATTERN`), stacked defensive disclaimers (`DEFENSIVE_HEDGING`), default OOXML shadows, raw ASCII underscores, Chinese/English template placeholders, table-indent junk, and out-of-bounds shapes.
-- `scripts/render_preview.py` — Cross-platform `.pptx` -> PDF -> per-slide PNGs + contact-sheet generator for Stage 2 visual review.
+- `src/ppt_design_hub/pptx_helpers.py` — Semantic typography roles, `strip_shadow()`, OOXML sub/superscript parser, academic table styling, chart theme, and formula PNG renderer.
+- `src/ppt_design_hub/lint_deck.py` — Deterministic PPTX, HTML, and PDF linter with JSON receipts and mechanical repair options.
+- `src/ppt_design_hub/render_preview.py` — Cross-platform PPTX/PDF to PNG and adaptive contact-sheet renderer.
+- `src/ppt_design_hub/check_env.py` — Capability matrix and documented fallback paths.
 
 ## Standard Workflow
 
+0. **Check capabilities:** Run `ppt-check-env` before choosing an engine. If unavailable, run `python "<SKILL_DIR>/scripts/check_env.py"`.
 1. **Route & Plan (`deck_plan.md`):** Pick one primary engine from the router above (plus optional `diagram-design` if needed). Decide slide count and density track from content volume; verify causal flow via Ghost Deck titles and ensure no adjacent slides repeat the same `layout_pattern`.
 2. **Design:** Align cover, body, and closing under one cohesive surface and global color lock (`references/visuals-and-balance.md`). Assign real code-drawn plots/diagrams (`matplotlib`/SVG/`diagram-design`) for quantitative or structural content.
-3. **Build & De-AI Prose Pass:** Execute via the chosen primary engine. Read `references/logic-and-prose.md` and run a lightweight prose pass (invoking `humanizer-zh` for Chinese decks or `stop-slop` for English decks when copy has AI-slogan phrasing, repetitive "not A, but B" contrast formulas, or bloated filler) while keeping formulas, units, and measured data untouched. Leave Speaker Notes empty unless explicitly requested.
-4. **Gate 1 — Deterministic Lint (Mandatory):** Run `python scripts/lint_deck.py <output_file>`. Fix every reported `P0` defect (and review `P1` warnings) with targeted edits to the offending slide/plan and re-run until exit code `0`.
-5. **Gate 2 — Visual Inspection:** Run `python scripts/render_preview.py <deck.pptx> --out preview/` (or `yu-apple`'s 4K PNG/contact-sheet export for HTML) and review both the contact sheet and per-slide PNGs for overlaps, balance, chart legibility, and cover-to-body continuity (`references/audit-and-qa.md`). Cap Stage 2 visual patch loops at **2 passes** (re-render only affected slides on pass 2); if unresolved after 2 passes, deliver the usable deck together with a concise root-cause diagnostic card (slide numbers, issue type, and concrete next-step options).
+3. **Build & De-AI Prose Pass:** Execute via the chosen primary engine and leave Speaker Notes empty unless explicitly requested.
+4. **Gate 1 — Deterministic Lint:** Prefer `ppt-lint <output_file>`, falling back only when unavailable to `python "<SKILL_DIR>/scripts/lint_deck.py" <output_file>`. Apply the same global-first rule to `ppt-preview` and `ppt-check-env`, using their matching script fallbacks. Lint `.pptx`, HTML, and final `.pdf` output. Use `--json`, `--p0-only`, `--max-issues`, `--fix`, `--plan`, and `--charts-meta-dir` when they apply. Review the relint result after `--fix` and retain the versioned SHA-256 receipt.
+5. **Gate 2 — Visual Inspection:** Use `ppt-preview <deck.pptx> --out preview/` or its script fallback (or `yu-apple`'s 4K PNG/contact-sheet export for HTML). Review each adaptive `contact_sheet_*.png` and per-slide PNGs for overlaps, balance, chart legibility, and cover-to-body continuity. Cap visual patch loops at two passes and use `--pages` to render the pass-two `patch_sheet.png`.

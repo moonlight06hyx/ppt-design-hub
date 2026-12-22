@@ -26,6 +26,14 @@ Before writing rendering code, write a concise `deck_plan.md` (or JSON/YAML) lis
 
 When QA flags a single slide, patch only that slide's block and build code rather than regenerating the entire deck.
 
+The machine-checked `deck_plan.md` table uses these five columns in order:
+
+| slide | role | title | layout_pattern | visual_carrier |
+| --- | --- | --- | --- | --- |
+| 1 | cover | One claim per title | hero-visual | KPI statement |
+
+For decks with **10 or more slides**, default to `theme.py` plus one module per 5–6 slides, or use `slides_data.json`. During repair, read and edit only the affected slide's source partition.
+
 ## 3. End-to-End Logic Chain & Genre-Matched Titles
 
 Build a continuous reasoning chain excluding dividers (e.g., Problem/Context -> Method/Evidence -> Analysis/Comparison -> Verification/Risk -> Conclusion/Next Steps).

@@ -4,6 +4,8 @@ Treat the first completed build as a **draft**. Never deliver a deck until it pa
 
 ## Stage 1: Deterministic Machine Lint (Mandatory Hard Gate)
 
+Run `ppt-lint` first. If the global command is unavailable, run `python "<SKILL_DIR>/scripts/lint_deck.py" <deck>`. Include `.pdf` exports in this gate and retain the versioned `RESULT: PASS` line with the first eight SHA-256 characters. Use `--json`, `--p0-only`, and `--max-issues` for report shape and `--plan` / `--charts-meta-dir` for plan and generated-chart checks. After `--fix`, use its automatic relint result as the new receipt.
+
 Run the bundled linter on the built file (use `python` on Windows if `python3` hits the Store stub; pass `--allow-notes` ONLY if the user explicitly requested speaker notes):
 
 ```bash
@@ -36,6 +38,8 @@ When `lint_deck.py` flags `TINY_FONT`, `BADGE_ORPHAN_WRAP`, or `TEXT_OVERFLOW_RI
 
 ## Stage 2: Visual Inspection (Rendered PNGs + Contact Sheet)
 
+Before visual review, compare generated chart summaries in `intermediate/charts/<stem>.meta.json` with the metrics shown in the deck. Use `ppt-preview` first, falling back to `python "<SKILL_DIR>/scripts/render_preview.py"` only when the global command is unavailable.
+
 Only **after** `lint_deck.py` exits with code `0`, render every slide to PNG and generate a full-deck contact sheet:
 
 ```bash
@@ -43,6 +47,8 @@ python scripts/render_preview.py <path-to-deck.pptx> --out preview/
 ```
 
 (For `yu-apple` HTML decks, use `yu-apple`'s 4K PNG + contact-sheet export and verify against its `qa-checklist.md`.)
+
+Review every adaptive `contact_sheet_*.png` in the first pass. Open individual slide PNGs only when a fine formula or dense table needs a closer look. Gather all affected slide numbers, fix those slides together in one edit pass, then run `ppt-preview <deck> --pages <affected-pages>`. The second pass reviews only the resulting `patch_sheet.png`.
 
 Review with fresh eyes for what code cannot detect:
 

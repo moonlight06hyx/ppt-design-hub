@@ -11,11 +11,12 @@
 ## 核心特性
 
 - **单总控 + 互斥主引擎路由**：每次任务严格只选 1 个主引擎执行（`ppt-master` / 内置 `python-pptx` / `yu-apple`），避免多个 PPT 技能平级冲突；按需横向联动 `diagram-design` 出图与 `humanizer-zh` / `stop-slop` / `anti-defensive-writing` 去 AI 味。
-- **确定性机器硬门禁 (`scripts/lint_deck.py`)**：
+- **确定性机器硬门禁 (`ppt-lint`)**：
   - **P0 阻塞级拦截**：演讲者备注（默认禁用，`--allow-notes` 例外）、Windows 不兼容 Linux CJK 字体（含 `<a:latin>` / `<a:ea>` / `<a:cs>` 与段落 `<a:defRPr>`）、Unicode 上下标豆腐块（`U+2070–U+209F`）、字号低于下限（PPTX 正文 `< 13.5 pt` / 表格 `< 12 pt`；HTML `1920x1080` `< 24 px` / `1280x720` `< 18 px`）、文本碰撞与纵向溢出、窄徽章异常换行、低对比度、页码总数不匹配、默认阴影、原始公式下划线、15 条中英文占位符正则与越界元素。
   - **P1 质量提醒**：灰调 AI 正文（含 `#64748B`，按形状自身填充背景判断）、首尾深浅割裂、` · ` 装饰点刷屏、表格手动换行多余缩进、标题纵坐标漂移、混用项目符号、**设问钩子标题 (`QUESTION_TITLE`)**、**AI 模板腔与翻译腔 (`AI_PROSE_PATTERN`)**、**堆叠防御性免责声明 (`DEFENSIVE_HEDGING`)**。
-- **内置 `python-pptx` 语义排版辅助 (`scripts/pptx_helpers.py`)**：角色化字号锁定、OOXML 原生上下标（`add_rich_runs("Li_{6}PS_{5}Cl")`）、符合 ECMA-376 顺序的三线学术表（`style_academic_table`）、`matplotlib` 主题对齐与高 DPI 透明公式渲染（`render_formula_png`）。
-- **跨平台预览与接触表渲染 (`scripts/render_preview.py`)**：支持 LibreOffice (`soffice`)，并在 Windows 本机提供 **PowerPoint COM (`pywin32`)** 无缝兜底 + `pymupdf` 转逐页 PNG 与总览接触表；Stage 2 看图返修上限 **2 轮**，超限则先交付可用成品并附根因诊断卡。
+- **内置 `python-pptx` 语义排版辅助 (`ppt_design_hub.pptx_helpers`)**：角色化字号锁定（含 `kpi_hero`）、OOXML 原生上下标（`add_rich_runs("Li_{6}PS_{5}Cl")`）、符合 ECMA-376 顺序的三线学术表、`matplotlib` 主题对齐与高 DPI 透明公式渲染。
+- **跨平台预览与接触表渲染 (`ppt-preview`)**：支持 LibreOffice (`soffice`)，在 Windows 可选用 **PowerPoint COM (`pywin32`)**，并通过 `pymupdf` 与 Poppler 生成逐页 PNG 和自适应接触表。
+- **环境能力矩阵 (`ppt-check-env`)**：报告 Python、依赖、外部渲染工具、CJK 字体与六个配套技能入口，并列出可用降级路径。
 - **用户指令最高优先级**：用户明确指定的模板、品牌色、字号或备注要求始终高于默认硬门禁。
 
 ---
@@ -42,19 +43,18 @@ flowchart TD
 ### 1. 安装 `ppt-design-hub`
 
 ```bash
-git clone --depth 1 https://github.com/moonlight06hyx/ppt-design-hub.git
-# 将仓库复制或联接到你的 Agent Skills 目录，例如：
-#   Antigravity / Gemini CLI: ~/.gemini/config/skills/ppt-design-hub
-#   Claude Code:              ~/.claude/skills/ppt-design-hub
-#   Codex CLI:                ~/.codex/skills/ppt-design-hub
+git clone https://github.com/moonlight06hyx/ppt-design-hub.git
+cd ppt-design-hub
+python -m pip install -e .
 ```
 
 ### 2. 安装 Python 依赖
 
+Optional dependency groups keep the core install small. Install `.[preview]` for PDF/Windows PowerPoint preview support, `.[plot]` for matplotlib chart and formula helpers, or `.[dev]` for tests and PDF linting.
+
 ```bash
-pip install -r requirements.txt
-# Windows 如需使用本机 PowerPoint COM 直接导出 PDF，额外安装：
-pip install pywin32
+python -m pip install -e ".[preview,plot]"
+python -m pip install -e ".[dev]"
 ```
 
 ### 3. 关联技能引导（供用户与其他 Agent 自助部署）
@@ -72,16 +72,31 @@ pip install pywin32
 
 ---
 
-## 脚本独立使用
+## CLI 用法
 
 ```bash
-# 机器质检（默认禁止演讲者备注；如需保留请附加 --allow-notes）
-python scripts/lint_deck.py path/to/deck.pptx
-python scripts/lint_deck.py path/to/deck.html
+# 能力检查
+ppt-check-env
+ppt-check-env --json
 
-# 导出逐页 PNG 与总览接触表
-python scripts/render_preview.py path/to/deck.pptx --out preview/ --dpi 150
+# 质检 PPTX、HTML 或 PDF，保留版本和 sha256 回执
+ppt-lint path/to/deck.pptx
+ppt-lint path/to/deck.pdf --profile yu-apple --json
+ppt-lint path/to/deck.pptx --plan deck_plan.md --charts-meta-dir intermediate/charts
+
+# 低副作用修复到新文件并自动重跑质检
+ppt-lint path/to/deck.pptx --fix
+
+# 渲染预览，也可只重渲染指定页
+ppt-preview path/to/deck.pptx --out preview/ --dpi 150
+ppt-preview path/to/deck.pptx --out preview/ --pages 2,5-6
 ```
+
+The installed commands are the primary interface. Before installation, the compatibility shims remain directly runnable with `python scripts/lint_deck.py`, `python scripts/render_preview.py`, and `python scripts/check_env.py`.
+
+## 与 `ppt-master` / `yu-apple` 的能力边界说明
+
+`ppt-design-hub` routes work and provides deterministic PPTX/HTML/PDF checks. It does not replace `ppt-master`'s editable DrawingML generation and round-trip workflow, and it does not supply `yu-apple`'s 4K HTML rendering style. Use the selected engine for authoring, then use this package's lint and preview commands for portable QA. The built-in `python-pptx` helpers provide typography, formula-run, table, chart-theme, and audit utilities without introducing a visual-template engine.
 
 ---
 
@@ -92,6 +107,9 @@ ppt-design-hub/
 ├── SKILL.md                          # 技能主入口与总控路由规则
 ├── README.md
 ├── LICENSE                           # MIT License (Copyright 2026 YanChunqiu)
+├── pyproject.toml                    # 依赖分层与全局 CLI 入口
+├── src/ppt_design_hub/               # 核心 Python 包
+├── examples/                         # 三页 demo、规划表与 lint 回执
 ├── requirements.txt
 ├── .gitignore
 ├── references/
@@ -100,9 +118,10 @@ ppt-design-hub/
 │   ├── audit-and-qa.md               # Gate 1 + Gate 2（2 轮上限 + 诊断卡）终检规范
 │   └── companion-setup.md            # 关联技能自助部署引导（供 Agent 与用户参考）
 └── scripts/
-    ├── lint_deck.py                  # P0/P1 确定性 CLI 质检器（支持 PPTX / HTML）
-    ├── pptx_helpers.py               # python-pptx 语义字号、OOXML 上下标、三线表与公式渲染
-    └── render_preview.py             # 跨平台 PPTX → PDF → PNG + 接触表渲染器
+    ├── lint_deck.py                  # 兼容转发入口
+    ├── pptx_helpers.py               # 兼容转发入口
+    ├── render_preview.py             # 兼容转发入口
+    └── check_env.py                  # 兼容转发入口
 ```
 
 ---

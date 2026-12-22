@@ -9,3 +9,6 @@ preview/
 Thumbs.db
 node_modules/
 .venv/
+*.egg-info/
+build/
+dist/

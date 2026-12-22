@@ -1,5 +1,11 @@
 # Cohesive Styling, Info-Bearing Visuals, and Engine Adapters
 
+## Five Rhythm-Page Roles and Restraint Rules
+
+Map the deck plan to five rhythm-page types. A `cover` or `title` role carries a proposition in large type. A `body` role with `process-flow` or a relationship diagram explains how factors connect. A `body` role with a chart or figure is an evidence-led visual page. A `body` role with `two-col-compare` or `3-line-table` is a comparison page. A `closing` role gathers the finding and next action. Vary the visual carrier while preserving a single reading path.
+
+Do not draw card borders around parallel points that are not independently meaningful. Keep theme accent color at or below **10% of the slide area**, focused on one or two anchors. Split a process flow or infographic when it exceeds **9 nodes**. Footer/source exceptions apply only in the bottom **12%** of the slide and to text of **80 characters or fewer**.
+
 Every visual element on a slide must earn its space by communicating real information within one unified visual language.
 
 ## 1. Whole-Deck Cohesion, Focus & Genre Blueprints

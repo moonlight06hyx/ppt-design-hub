@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ppt-design-hub"
+version = "1.1.0"
+description = "Skin-agnostic presentation tooling with deterministic lint and preview commands"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+  "python-pptx",
+  "Pillow",
+  "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+preview = [
+  "pymupdf",
+  "pywin32; sys_platform == 'win32'",
+]
+plot = ["matplotlib"]
+dev = ["pytest", "pymupdf", "matplotlib"]
+
+[project.scripts]
+ppt-lint = "ppt_design_hub.lint_deck:main"
+ppt-preview = "ppt_design_hub.render_preview:main"
+ppt-check-env = "ppt_design_hub.check_env:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
