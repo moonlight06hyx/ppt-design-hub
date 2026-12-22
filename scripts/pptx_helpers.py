@@ -63,11 +63,28 @@ def _set_run_font(
     run.font.italic = italic
     run.font.color.rgb = RGBColor(*color_rgb)
     rPr = run._r.get_or_add_rPr()
-    for tag in ("a:ea", "a:cs"):
+    # CT_TextCharacterProperties places latin/ea/cs before hyperlinks, rtl,
+    # and extLst. Reinsert all three slots instead of appending after an
+    # existing hlinkClick or extension node.
+    font_tags = ("a:latin", "a:ea", "a:cs")
+    existing = []
+    for tag in font_tags:
         el = rPr.find(qn(tag))
-        if el is None:
-            el = etree.SubElement(rPr, qn(tag))
+        if el is not None:
+            rPr.remove(el)
+        else:
+            el = etree.Element(qn(tag))
         el.set("typeface", font_name)
+        existing.append(el)
+    after_tags = {qn(tag) for tag in ("a:sym", "a:hlinkClick", "a:hlinkMouseOver", "a:rtl", "a:extLst")}
+    insert_idx = len(rPr)
+    for i, child in enumerate(rPr):
+        if child.tag in after_tags:
+            insert_idx = i
+            break
+    for el in existing:
+        rPr.insert(insert_idx, el)
+        insert_idx += 1
 
 
 def add_rich_runs(
@@ -157,7 +174,14 @@ def strip_shadow(shape) -> None:
         effectLst = spPr.find(qn("a:effectLst"))
         if effectLst is not None:
             spPr.remove(effectLst)
-        etree.SubElement(spPr, qn("a:effectLst"))
+        effectLst = etree.Element(qn("a:effectLst"))
+        after_tags = {qn(tag) for tag in ("a:scene3d", "a:sp3d", "a:extLst")}
+        insert_idx = len(spPr)
+        for i, child in enumerate(spPr):
+            if child.tag in after_tags:
+                insert_idx = i
+                break
+        spPr.insert(insert_idx, effectLst)
 
     style = sp.find(qn("p:style"))
     if style is not None:

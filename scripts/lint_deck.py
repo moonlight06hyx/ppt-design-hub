@@ -12,6 +12,7 @@ cannot be glossed over.
 from __future__ import annotations
 
 import argparse
+import io
 import math
 import re
 import sys
@@ -138,6 +139,47 @@ def _effective_pt(run, paragraph) -> Optional[float]:
         return run.font.size.pt
     if paragraph.font.size is not None:
         return paragraph.font.size.pt
+    # python-pptx does not expose inherited OOXML defaults consistently. Read
+    # the run/paragraph XML as a final fallback so master-level typography is
+    # still checked deterministically.
+    try:
+        from pptx.oxml.ns import qn
+
+        def _size(el) -> Optional[float]:
+            if el is None:
+                return None
+            raw = el.get("sz")
+            if raw and raw.isdigit():
+                return int(raw) / 100.0
+            return None
+
+        r_pr = run._r.find(qn("a:rPr"))
+        pt = _size(r_pr)
+        if pt is not None:
+            return pt
+        # <a:fld> is a peer of <a:r> under <a:p>, so it is not necessarily
+        # represented by run._r.getparent(). Inspect field-local rPr/pPr too.
+        parent = run._r.getparent()
+        field_nodes = []
+        if parent is not None and parent.tag == qn("a:fld"):
+            field_nodes.append(parent)
+        field_nodes.extend(paragraph._p.findall(qn("a:fld")))
+        for field in field_nodes:
+            pt = _size(field.find(qn("a:rPr")))
+            if pt is not None:
+                return pt
+            field_ppr = field.find(qn("a:pPr"))
+            if field_ppr is not None:
+                pt = _size(field_ppr.find(qn("a:defRPr")))
+                if pt is not None:
+                    return pt
+        p_pr = paragraph._p.find(qn("a:pPr"))
+        if p_pr is not None:
+            pt = _size(p_pr.find(qn("a:defRPr")))
+        if pt is not None:
+            return pt
+    except Exception:
+        pass
     return None
 
 
@@ -272,6 +314,140 @@ def _box_overlap_area(a: Tuple[float, float, float, float], b: Tuple[float, floa
     return (x2 - x1) * (y2 - y1)
 
 
+def _rotation_is_protective(raw: Optional[str]) -> bool:
+    """Return whether an OOXML rotation needs collision protection."""
+    try:
+        degrees = (int(raw or "0") / 60000.0) % 360.0
+    except (TypeError, ValueError):
+        return False
+    return min(abs(degrees), abs(degrees - 360.0), abs(degrees - 180.0)) > 2.0
+
+
+def _group_transform(shape, x_origin: float, y_origin: float, x_scale: float, y_scale: float):
+    """Compose a group's off/ext/chOff/chExt affine transform in inches."""
+    from pptx.oxml.ns import qn
+
+    try:
+        xfrm = shape._element.find(qn("p:grpSpPr"))
+        xfrm = xfrm.find(qn("a:xfrm")) if xfrm is not None else None
+        if xfrm is None:
+            return x_origin, y_origin, x_scale, y_scale, False
+        off = xfrm.find(qn("a:off"))
+        ch_off = xfrm.find(qn("a:chOff"))
+        ext = xfrm.find(qn("a:ext"))
+        ch_ext = xfrm.find(qn("a:chExt"))
+        if any(el is None for el in (off, ch_off, ext, ch_ext)):
+            return x_origin, y_origin, x_scale, y_scale, _rotation_is_protective(xfrm.get("rot"))
+        off_x = int(off.get("x", "0")) / 914400.0
+        off_y = int(off.get("y", "0")) / 914400.0
+        child_x = int(ch_off.get("x", "0")) / 914400.0
+        child_y = int(ch_off.get("y", "0")) / 914400.0
+        ext_x = int(ext.get("cx", "0"))
+        ext_y = int(ext.get("cy", "0"))
+        child_ext_x = int(ch_ext.get("cx", "0"))
+        child_ext_y = int(ch_ext.get("cy", "0"))
+        sx = ext_x / child_ext_x if child_ext_x and ext_x else 1.0
+        sy = ext_y / child_ext_y if child_ext_y and ext_y else 1.0
+        return (
+            x_origin + (off_x - child_x * sx) * x_scale,
+            y_origin + (off_y - child_y * sy) * y_scale,
+            x_scale * sx,
+            y_scale * sy,
+            _rotation_is_protective(xfrm.get("rot")),
+        )
+    except (TypeError, ValueError, ZeroDivisionError):
+        return x_origin, y_origin, x_scale, y_scale, False
+
+
+def _shape_box(shape, x_origin: float, y_origin: float, x_scale: float, y_scale: float):
+    has_coords = all(v is not None for v in (shape.left, shape.top, shape.width, shape.height))
+    if not has_coords:
+        return False, (0.0, 0.0, 0.0, 0.0)
+    left = x_origin + shape.left.inches * x_scale
+    top = y_origin + shape.top.inches * y_scale
+    right = left + shape.width.inches * x_scale
+    bottom = top + shape.height.inches * y_scale
+    return True, (left, top, right, bottom)
+
+
+def _is_omath_run(run) -> bool:
+    try:
+        from pptx.oxml.ns import qn
+
+        return any(parent.tag == qn("m:oMath") for parent in run._r.iterancestors())
+    except Exception:
+        return False
+
+
+def _solid_fill_info(fill):
+    """Return (kind, RGB) where kind is opaque, translucent, or unknown."""
+    from pptx.enum.dml import MSO_FILL
+    from pptx.oxml.ns import qn
+
+    try:
+        if fill.type != MSO_FILL.SOLID:
+            return "unknown", None
+        rgb = _get_solid_rgb(fill)
+        if rgb is None:
+            return "unknown", None
+        solid = fill._xPr.find(qn("a:solidFill"))
+        color = next(iter(solid), None) if solid is not None else None
+        alpha_el = color.find(qn("a:alpha")) if color is not None else None
+        alpha = int(alpha_el.get("val", "100000")) if alpha_el is not None else 100000
+        return ("translucent" if alpha < 85000 else "opaque"), rgb
+    except Exception:
+        return "unknown", None
+
+
+def _image_is_vector(shape) -> bool:
+    try:
+        ext = str(getattr(shape.image, "ext", "")).lower()
+        blob = shape.image.blob
+        svg_probe = blob.lstrip(b"\xef\xbb\xbf \t\r\n")[:16].lower()
+        is_emf = len(blob) >= 44 and blob[40:44] == b" EMF"
+        return ext in {"svg", "emf", "wmf"} or svg_probe.startswith((b"<?xml", b"<svg")) or is_emf or blob.startswith(b"\xd7\xcd\xc6\x9a")
+    except Exception:
+        return False
+
+
+def _lint_picture(shape, idx: int, box, p0: List[str], p1: List[str]) -> None:
+    """Check raster image geometry and effective DPI with crop awareness."""
+    if _image_is_vector(shape):
+        return
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(shape.image.blob)) as opened:
+            image = ImageOps.exif_transpose(opened).copy()
+        px_w, px_h = image.size
+        left = float(getattr(shape, "crop_left", 0.0) or 0.0)
+        right = float(getattr(shape, "crop_right", 0.0) or 0.0)
+        top = float(getattr(shape, "crop_top", 0.0) or 0.0)
+        bottom = float(getattr(shape, "crop_bottom", 0.0) or 0.0)
+        vis_w = 1.0 - left - right
+        vis_h = 1.0 - top - bottom
+        if vis_w <= 0 or vis_h <= 0 or px_w <= 0 or px_h <= 0:
+            return
+        l, t, r, b = box
+        box_w = r - l
+        box_h = b - t
+        if box_w <= 0 or box_h <= 0:
+            return
+        source_ratio = (px_w * vis_w) / (px_h * vis_h)
+        placed_ratio = box_w / box_h
+        deviation = abs(source_ratio / placed_ratio - 1.0)
+        if deviation > 0.10:
+            p0.append(f"[P0 IMAGE_DISTORTION] Slide {idx}: picture '{shape.name}' aspect deviation {deviation:.1%} after crop.")
+        elif deviation >= 0.05:
+            p1.append(f"[P1 IMAGE_DISTORTION] Slide {idx}: picture '{shape.name}' aspect deviation {deviation:.1%} after crop.")
+        dpi = min((px_w * vis_w) / box_w, (px_h * vis_h) / box_h) if box_w and box_h else 0
+        if dpi < 120:
+            p1.append(f"[P1 LOW_RES_IMAGE] Slide {idx}: picture '{shape.name}' effective DPI {dpi:.1f} < 120.")
+    except Exception:
+        # Unsupported or malformed image streams must not crash the linter.
+        return
+
+
 def _lint_shape(
     shape,
     idx: int,
@@ -288,69 +464,71 @@ def _lint_shape(
             Tuple[float, float, float, float],
             Tuple[float, float, float, float],
             Tuple[float, float, float, float],
+            bool,
         ]
     ],
     logo_boxes: List[Tuple[str, Tuple[float, float, float, float]]],
     title_y_candidates: List[float],
     bad_fonts_seen: Set[str],
-    is_top_level: bool = True,
-    y_offset_in: float = 0.0,
+    background_candidates: Optional[List[Tuple[int, Tuple[float, float, float, float], str, Optional[Tuple[int, int, int]]]]] = None,
+    order_counter: Optional[List[int]] = None,
+    x_origin: float = 0.0,
+    y_origin: float = 0.0,
+    x_scale: float = 1.0,
     y_scale: float = 1.0,
+    rotation_protected: bool = False,
 ) -> None:
     from pptx.enum.dml import MSO_FILL
     from pptx.enum.shapes import MSO_SHAPE_TYPE
     from pptx.oxml.ns import qn
 
-    # Recurse into grouped shapes (common in ppt-master SVG->PPTX exports), propagating slide-relative Y offset
+    # Recurse into grouped shapes and compose the full affine transform. Group
+    # rotations protect all descendants from AABB collision heuristics.
     if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
-        child_y_off = y_offset_in
-        child_y_scale = y_scale
-        try:
-            xfrm = shape._element.find(qn("p:grpSpPr"))
-            if xfrm is not None:
-                xfrm = xfrm.find(qn("a:xfrm"))
-            if xfrm is not None:
-                off = xfrm.find(qn("a:off"))
-                ch_off = xfrm.find(qn("a:chOff"))
-                ext = xfrm.find(qn("a:ext"))
-                ch_ext = xfrm.find(qn("a:chExt"))
-                if off is not None and ch_off is not None:
-                    oy = int(off.get("y", "0")) / 914400.0
-                    cy = int(ch_off.get("y", "0")) / 914400.0
-                    sy = 1.0
-                    if ext is not None and ch_ext is not None:
-                        e_cy = int(ext.get("cy", "0"))
-                        c_cy = int(ch_ext.get("cy", "0"))
-                        if c_cy > 0 and e_cy > 0:
-                            sy = e_cy / c_cy
-                    child_y_off = y_offset_in + oy * y_scale - cy * sy * y_scale
-                    child_y_scale = y_scale * sy
-        except Exception:
-            pass
+        child_x_origin, child_y_origin, child_x_scale, child_y_scale, group_rotated = _group_transform(
+            shape, x_origin, y_origin, x_scale, y_scale
+        )
+        child_rotated = rotation_protected or group_rotated
         for child in shape.shapes:
             _lint_shape(
                 child, idx, total_slides, slide_w, slide_h, slide_bg_rgb,
                 p0, p1, text_boxes, logo_boxes, title_y_candidates, bad_fonts_seen,
-                is_top_level=False, y_offset_in=child_y_off, y_scale=child_y_scale,
+                background_candidates, order_counter,
+                x_origin=child_x_origin, y_origin=child_y_origin,
+                x_scale=child_x_scale, y_scale=child_y_scale,
+                rotation_protected=child_rotated,
             )
         return
 
-    has_coords = all(v is not None for v in (shape.left, shape.top, shape.width, shape.height))
-    l_in = shape.left.inches if has_coords else 0.0
-    t_in = shape.top.inches if has_coords else 0.0
-    r_in = l_in + (shape.width.inches if has_coords else 0.0)
-    b_in = t_in + (shape.height.inches if has_coords else 0.0)
+    has_coords, (l_in, t_in, r_in, b_in) = _shape_box(shape, x_origin, y_origin, x_scale, y_scale)
+    sp = shape._element
+    shape_rotation_protected = rotation_protected
+    try:
+        shape_xfrm = sp.find(qn("p:spPr"))
+        shape_xfrm = shape_xfrm.find(qn("a:xfrm")) if shape_xfrm is not None else None
+        shape_rotation_protected = shape_rotation_protected or _rotation_is_protective(
+            shape_xfrm.get("rot") if shape_xfrm is not None else None
+        )
+    except Exception:
+        pass
+    rotation_protected = shape_rotation_protected
+    if order_counter is not None:
+        order_counter[0] += 1
+        current_order = order_counter[0]
+    else:
+        current_order = 0
 
     has_visible_text = shape.has_text_frame and bool(shape.text_frame.text.strip())
-    is_content_shape = has_visible_text or shape.has_table or shape.shape_type == MSO_SHAPE_TYPE.CHART
+    is_content_shape = has_visible_text or shape.has_table or bool(getattr(shape, "has_chart", False))
 
     # Track top-right logo pictures for header collision checks
-    if is_top_level and has_coords and shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+    if has_coords and shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
         if t_in < slide_h * 0.18 and l_in > slide_w * 0.65:
             logo_boxes.append((shape.name, (l_in, t_in, r_in, b_in)))
+        _lint_picture(shape, idx, (l_in, t_in, r_in, b_in), p0, p1)
 
     # 1. Out-of-bounds check (only for content-bearing shapes; ignore decorative edge-bleed shapes)
-    if is_top_level and has_coords and is_content_shape:
+    if has_coords and is_content_shape:
         if (
             l_in < -OOB_TOLERANCE_IN
             or t_in < -OOB_TOLERANCE_IN
@@ -363,7 +541,6 @@ def _lint_shape(
             )
 
     # 2. Default theme shadow check on flat shapes
-    sp = shape._element
     style_el = sp.find(qn("p:style"))
     if style_el is not None:
         eff_ref = style_el.find(qn("a:effectRef"))
@@ -372,9 +549,20 @@ def _lint_shape(
                 f"[P0 DEFAULT_SHADOW] Slide {idx}: shape '{shape.name}' has "
                 f"<a:effectRef idx=\"{eff_ref.get('idx')}\">. Call strip_shadow(shape)."
             )
+    sp_pr = sp.find(qn("p:spPr"))
+    if sp_pr is not None:
+        effect_lst = sp_pr.find(qn("a:effectLst"))
+        if effect_lst is not None:
+            for shadow in effect_lst.findall(qn("a:outerShdw")):
+                alpha_values = [int(a.get("val", "100000")) for a in shadow.iter(qn("a:alpha")) if a.get("val", "").isdigit()]
+                if not alpha_values or min(alpha_values) > 15000:
+                    p0.append(
+                        f"[P0 DEFAULT_SHADOW] Slide {idx}: shape '{shape.name}' has an opaque explicit outer shadow. "
+                        "Use strip_shadow(shape) or a soft shadow with alpha <= 15000."
+                    )
 
-    in_footer_zone = is_top_level and t_in >= slide_h * FOOTER_ZONE_RATIO
-    in_top_margin = is_top_level and b_in <= slide_h * TOP_MARGIN_RATIO
+    in_footer_zone = t_in >= slide_h * FOOTER_ZONE_RATIO
+    in_top_margin = b_in <= slide_h * TOP_MARGIN_RATIO
 
     # 3. Tables
     if shape.has_table:
@@ -418,6 +606,23 @@ def _lint_shape(
                                 f"on '{rt[:35]}'. Split columns/slides; never shrink font."
                             )
         return
+
+    # Native chart labels and axes are managed by Office and do not represent
+    # ordinary text boxes for this linter's prose/typography rules.
+    if bool(getattr(shape, "has_chart", False)):
+        return
+
+    # Office Math is rendered by PowerPoint's OMML engine. If a text shape is
+    # made entirely of <m:oMath> runs, leave it to that engine instead of
+    # applying ordinary prose, font, or underscore rules.
+    if has_visible_text and sp.find(".//" + qn("m:oMath")) is not None:
+        non_math = []
+        for paragraph in shape.text_frame.paragraphs:
+            for run in paragraph.runs:
+                if not _is_omath_run(run):
+                    non_math.append(run.text or "")
+        if not "".join(non_math).strip():
+            return
 
     # 4. Text frames
     if not has_visible_text:
@@ -476,12 +681,12 @@ def _lint_shape(
             pt = _effective_pt(r, p)
             if pt:
                 max_pt = max(max_pt, pt)
-    if is_top_level and has_coords and 0.1 < t_in < slide_h * 0.26 and max_pt >= 20.0 and len(full_text) <= 45:
+    if has_coords and 0.1 < t_in < slide_h * 0.26 and max_pt >= 20.0 and len(full_text) <= 45:
         title_y_candidates.append(t_in)
 
     # Check rhetorical-question titles (cover & slide headings >= 20 pt in upper 60% of slide)
     one_line_title = re.sub(r"\s+", " ", full_text).strip()
-    effective_t_in = y_offset_in + t_in * y_scale
+    effective_t_in = t_in
     if (
         max_pt >= 20.0
         and effective_t_in < slide_h * 0.60
@@ -507,14 +712,40 @@ def _lint_shape(
 
     # 4b. Contrast, font portability, and font-size check
     bg_rgb = None
+    contrast_unverifiable = False
     try:
         if hasattr(shape, "fill"):
-            if shape.fill.type == MSO_FILL.SOLID:
-                bg_rgb = _get_solid_rgb(shape.fill)
-            elif shape.fill.type in (MSO_FILL.BACKGROUND, None):
-                bg_rgb = slide_bg_rgb
+            fill_kind, fill_rgb = _solid_fill_info(shape.fill)
+            fill_type = getattr(shape.fill, "type", None)
+            if fill_kind == "opaque":
+                bg_rgb = fill_rgb
+            elif fill_kind == "translucent":
+                contrast_unverifiable = True
+            elif fill_type not in (None, MSO_FILL.BACKGROUND):
+                # A gradient, picture, pattern, or scheme color without a
+                # static RGB must never be guessed as slide background.
+                contrast_unverifiable = True
+            else:
+                # Resolve the topmost lower z-order candidate that covers at
+                # least 80% of this text box. A translucent or non-static
+                # surface is reported as P1 instead of guessing its blend.
+                box = (l_in, t_in, r_in, b_in)
+                box_area = max((r_in - l_in) * (b_in - t_in), 0.0)
+                if background_candidates and box_area:
+                    for cand_order, cand_box, cand_kind, cand_rgb in reversed(background_candidates):
+                        if cand_order >= current_order:
+                            continue
+                        overlap = _box_overlap_area(box, cand_box)
+                        if overlap / box_area >= 0.80:
+                            if cand_kind == "opaque":
+                                bg_rgb = cand_rgb
+                            else:
+                                contrast_unverifiable = True
+                            break
+                if bg_rgb is None and not contrast_unverifiable:
+                    bg_rgb = slide_bg_rgb
     except Exception:
-        bg_rgb = None
+        bg_rgb = slide_bg_rgb
 
     short_caption = _is_short_caption(full_text, len(shape.text_frame.paragraphs))
     min_allowed = CAPTION_PT_FLOOR if short_caption else BODY_PT_FLOOR
@@ -522,10 +753,15 @@ def _lint_shape(
         in_top_margin and (is_page_num or len(full_text) <= 18)
     )
 
+    if contrast_unverifiable:
+        p1.append(
+            f"[P1 CONTRAST_UNVERIFIABLE] Slide {idx}: shape '{shape.name}' sits on a translucent or non-static surface."
+        )
+
     for p in shape.text_frame.paragraphs:
         if p.runs:
             washed_out_flagged = False
-            contrast_failed = False
+            contrast_failed = contrast_unverifiable
             for r in p.runs:
                 rt = r.text.strip()
                 if not rt:
@@ -609,25 +845,57 @@ def _lint_shape(
                     )
 
     # 4c. Narrow-box badge wrap (including top-margin 01/02 header badges) & vertical overflow check
-    if is_top_level and has_coords:
+    if has_coords:
         est_w, est_h, badge_wrap = _estimate_text_metrics(shape)
+        box_width = max(r_in - l_in, 0.0)
+        box_height = max(b_in - t_in, 0.0)
         if badge_wrap and not in_footer_zone:
             p0.append(
                 f"[P0 BADGE_ORPHAN_WRAP] Slide {idx}: narrow badge/tag '{full_text}' in '{shape.name}' "
                 f"(width={shape.width.inches:.2f} in) wraps awkwardly. Widen the badge or shorten label."
             )
-        elif not exempt_margin_meta and shape.height.inches > 0.15 and est_h > shape.height.inches * 1.35 and len(full_text) > 12:
+        elif not exempt_margin_meta and box_height > 0.15 and est_h > box_height * 1.35 and len(full_text) > 12:
             p1.append(
                 f"[P1 TEXT_OVERFLOW_RISK] Slide {idx}: '{shape.name}' ('{full_text[:28]}...') "
-                f"estimated text height {est_h:.2f} in > box height {shape.height.inches:.2f} in."
+                f"estimated text height {est_h:.2f} in > box height {box_height:.2f} in."
             )
 
-        area = shape.width.inches * shape.height.inches
+        area = box_width * box_height
         if not exempt_margin_meta and area < (slide_w * slide_h * 0.45):
             ink_box = (l_in, t_in, min(r_in, l_in + est_w), min(b_in, t_in + max(est_h, 0.3)))
             # Uncapped vertical ink box catches wrapped KPI/title text spilling into shapes below
             spill_box = (l_in, t_in, min(r_in, l_in + max(est_w, 0.3)), max(b_in, t_in + est_h))
-            text_boxes.append((shape.name, full_text[:25], (l_in, t_in, r_in, b_in), ink_box, spill_box))
+            text_boxes.append((shape.name, full_text[:25], (l_in, t_in, r_in, b_in), ink_box, spill_box, rotation_protected))
+
+
+def _collect_background_candidates(slide):
+    """Flatten slide z-order into static surfaces for transparent text boxes."""
+    from pptx.enum.dml import MSO_FILL
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    candidates = []
+    counter = [0]
+
+    def visit(shape, x_origin=0.0, y_origin=0.0, x_scale=1.0, y_scale=1.0):
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            nx, ny, nsx, nsy, _ = _group_transform(shape, x_origin, y_origin, x_scale, y_scale)
+            for child in shape.shapes:
+                visit(child, nx, ny, nsx, nsy)
+            return
+        counter[0] += 1
+        has_coords, box = _shape_box(shape, x_origin, y_origin, x_scale, y_scale)
+        if not has_coords:
+            return
+        kind, rgb = _solid_fill_info(shape.fill) if hasattr(shape, "fill") else ("unknown", None)
+        if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+            kind, rgb = "unknown", None
+        fill_type = getattr(shape.fill, "type", None) if hasattr(shape, "fill") else None
+        if kind != "unknown" or shape.shape_type == MSO_SHAPE_TYPE.PICTURE or fill_type not in (None, MSO_FILL.BACKGROUND):
+            candidates.append((counter[0], box, kind, rgb))
+
+    for shape in slide.shapes:
+        visit(shape)
+    return candidates
 
 
 def lint_pptx(path: Path, allow_notes: bool = False) -> Tuple[List[str], List[str]]:
@@ -666,11 +934,14 @@ def lint_pptx(path: Path, allow_notes: bool = False) -> Tuple[List[str], List[st
                 Tuple[float, float, float, float],
                 Tuple[float, float, float, float],
                 Tuple[float, float, float, float],
+                bool,
             ]
         ] = []
         logo_boxes: List[Tuple[str, Tuple[float, float, float, float]]] = []
         title_y_candidates: List[float] = []
         bad_fonts_seen: Set[str] = set()
+        background_candidates = _collect_background_candidates(slide)
+        order_counter = [0]
 
         for shape in slide.shapes:
             if shape.has_text_frame:
@@ -678,14 +949,16 @@ def lint_pptx(path: Path, allow_notes: bool = False) -> Tuple[List[str], List[st
             _lint_shape(
                 shape, idx, total_slides, slide_w, slide_h, slide_bg_rgb,
                 p0, p1, text_boxes, logo_boxes, title_y_candidates, bad_fonts_seen,
-                is_top_level=True,
+                background_candidates, order_counter,
             )
 
         if idx > 1 and idx < total_slides and title_y_candidates:
             deck_title_ys.append((idx, min(title_y_candidates)))
 
         # Check actual ink extent of title/header against top-right logos
-        for tname, ttxt, tbox, ink_box, _ in text_boxes:
+        for tname, ttxt, tbox, ink_box, _, rotated in text_boxes:
+            if rotated:
+                continue
             if tbox[1] < slide_h * 0.18:
                 for lname, lbox in logo_boxes:
                     ov = _box_overlap_area(ink_box, lbox)
@@ -696,11 +969,13 @@ def lint_pptx(path: Path, allow_notes: bool = False) -> Tuple[List[str], List[st
 
         # Check severe pairwise text-box overlap (both static boxes and wrapped vertical spill)
         for i in range(len(text_boxes)):
-            n1, t1, b1, _, sp1 = text_boxes[i]
+            n1, t1, b1, _, sp1, rot1 = text_boxes[i]
             a1 = max((b1[2] - b1[0]) * (b1[3] - b1[1]), 0.05)
             sp1_overflowed = sp1[3] > b1[3] + 0.08
             for j in range(i + 1, len(text_boxes)):
-                n2, t2, b2, _, sp2 = text_boxes[j]
+                n2, t2, b2, _, sp2, rot2 = text_boxes[j]
+                if rot1 or rot2:
+                    continue
                 a2 = max((b2[2] - b2[0]) * (b2[3] - b2[1]), 0.05)
                 sp2_overflowed = sp2[3] > b2[3] + 0.08
 
@@ -774,6 +1049,60 @@ def _detect_html_floor(content: str) -> Tuple[float, str]:
     return HTML_BODY_PX_720, "1280x720"
 
 
+def _flatten_css_blocks(style_text: str) -> List[Tuple[str, str]]:
+    """Parse simple CSS blocks while retaining rules nested under @media."""
+    style_text = re.sub(r"/\*.*?\*/", "", style_text, flags=re.DOTALL)
+    blocks: List[Tuple[str, str]] = []
+    i = 0
+    n = len(style_text)
+    while i < n:
+        open_idx = style_text.find("{", i)
+        if open_idx < 0:
+            break
+        selector = style_text[i:open_idx].strip()
+        selector = selector.rsplit(";", 1)[-1].strip()
+        depth = 1
+        j = open_idx + 1
+        while j < n and depth:
+            if style_text[j] == "{":
+                depth += 1
+            elif style_text[j] == "}":
+                depth -= 1
+            j += 1
+        if depth:
+            break
+        body = style_text[open_idx + 1 : j - 1]
+        if selector.lower().startswith("@media"):
+            if "print" not in selector.lower():
+                blocks.extend(_flatten_css_blocks(body))
+        elif selector.lower().startswith("@supports") or selector.lower().startswith("@layer"):
+            blocks.extend(_flatten_css_blocks(body))
+        else:
+            blocks.append((selector.strip().lower(), body))
+        i = j
+    return blocks
+
+
+def _css_px(value: str, css_vars: Dict[str, float]) -> Optional[float]:
+    value = re.sub(r"\s*!important\s*$", "", value.strip(), flags=re.IGNORECASE).lower()
+    if value.startswith("var("):
+        m = re.match(r"var\(\s*(--[\w-]+)(?:\s*,\s*([^)]*))?\)", value)
+        if not m:
+            return None
+        if m.group(1) in css_vars:
+            return css_vars[m.group(1)]
+        return _css_px(m.group(2), css_vars) if m.group(2) else None
+    if value.startswith("clamp("):
+        args = value[6:-1].split(",")
+        return _css_px(args[0], css_vars) if args else None
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(px|pt|rem|em)?$", value)
+    if not m:
+        return None
+    number = float(m.group(1))
+    unit = m.group(2) or "px"
+    return number * (96.0 / 72.0) if unit == "pt" else number * 16.0 if unit in ("rem", "em") else number
+
+
 def lint_html(path: Path) -> Tuple[List[str], List[str]]:
     content = path.read_text(encoding="utf-8", errors="ignore")
     p0: List[str] = []
@@ -794,9 +1123,7 @@ def lint_html(path: Path) -> Tuple[List[str], List[str]]:
     css_blocks: List[Tuple[str, str]] = []
     # Extract <style>...</style> rule blocks so multi-line selectors are accurately matched
     for sm in re.finditer(r"<style[^>]*>(.*?)</style>", content, flags=re.IGNORECASE | re.DOTALL):
-        style_text = re.sub(r"/\*.*?\*/", "", sm.group(1), flags=re.DOTALL)
-        for bm in re.finditer(r"([^{}]+)\{([^{}]+)\}", style_text):
-            css_blocks.append((bm.group(1).strip().lower(), bm.group(2)))
+        css_blocks.extend(_flatten_css_blocks(sm.group(1)))
     table_floor = 22.0 if canvas_label == "1920x1080" else 15.0
     table_re = re.compile(r"\b(table|thead|tbody|tr|td|th)\b", re.IGNORECASE)
 
@@ -807,40 +1134,60 @@ def lint_html(path: Path) -> Tuple[List[str], List[str]]:
         css_blocks.append((tag_ctx, im.group(2)))
 
     for selector_ctx, decls in css_blocks:
+        selector_ctx = selector_ctx.rsplit(";", 1)[-1].strip()
         if any(k in selector_ctx for k in exempt_kw) or exempt_token_re.search(selector_ctx):
             continue
         active_floor = table_floor if table_re.search(selector_ctx) else body_floor
-        for m in re.finditer(r"font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*px", decls, re.IGNORECASE):
-            px = float(m.group(1))
+        for m in re.finditer(r"font-size\s*:\s*([^;]+)", decls, re.IGNORECASE):
+            raw_value = m.group(1).strip()
+            var_match = re.match(r"var\(\s*(--[a-zA-Z0-9_-]+)", raw_value, re.IGNORECASE)
+            if var_match and any(k in var_match.group(1).lower() for k in exempt_kw):
+                continue
+            px = _css_px(m.group(1), css_vars)
+            if px is None:
+                continue
             if px < active_floor:
                 short_sel = re.sub(r"\s+", " ", selector_ctx)[-50:].strip()
                 p0.append(
                     f"[P0 TINY_FONT] HTML ({canvas_label}) font-size: {px:.1f}px < {active_floor:.0f}px near '{short_sel}'. "
                     "Do NOT shrink font size! Trim copy or add another slide."
                 )
-        for m in re.finditer(r"font-size\s*:\s*var\(\s*(--[a-zA-Z0-9_-]+)(?:\s*,\s*([^)]+))?\s*\)", decls, re.IGNORECASE):
-            var_name = m.group(1).lower()
-            if any(k in var_name for k in exempt_kw):
-                continue
-            if var_name in css_vars and css_vars[var_name] < active_floor:
-                p0.append(
-                    f"[P0 TINY_FONT] HTML ({canvas_label}) font-size: var({var_name})={css_vars[var_name]:.1f}px < {active_floor:.0f}px. "
-                    "Do NOT shrink font size! Trim copy or add another slide."
-                )
-            elif var_name not in css_vars and m.group(2):
-                fb_m = re.match(r"([0-9]+(?:\.[0-9]+)?)\s*px", m.group(2).strip(), re.IGNORECASE)
-                if fb_m and float(fb_m.group(1)) < active_floor:
-                    p0.append(
-                        f"[P0 TINY_FONT] HTML ({canvas_label}) font-size fallback: {float(fb_m.group(1)):.1f}px < {active_floor:.0f}px. "
-                        "Do NOT shrink font size! Trim copy or add another slide."
-                    )
 
-    visible = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", content, flags=re.IGNORECASE | re.DOTALL)
+    visible = re.sub(r"<(script|style|svg)[^>]*>.*?</\1>", " ", content, flags=re.IGNORECASE | re.DOTALL)
     visible = re.sub(r"<[^>]+>", " ", visible)
     for ph in _find_placeholders(visible):
         p0.append(f"[P0 PLACEHOLDER] HTML visible text contains '{ph}'.")
     for us in _find_raw_underscores(visible):
         p0.append(f"[P0 RAW_UNDERSCORE] HTML visible text contains raw '{us}'. Use <sub>/<sup> or KaTeX/SVG.")
+
+    # QUESTION_TITLE is limited to h1-h3 and elements carrying a heading class.
+    title_texts: List[str] = []
+    heading_re = re.compile(r"<h[1-3]\b[^>]*>(.*?)</h[1-3]>", re.IGNORECASE | re.DOTALL)
+    class_heading_re = re.compile(
+        r"<[^>]*class\s*=\s*['\"][^'\"]*\bheading\b[^'\"]*['\"][^>]*>(.*?)</[^>]+>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for match in list(heading_re.finditer(content)) + list(class_heading_re.finditer(content)):
+        title_texts.append(re.sub(r"<[^>]+>", " ", match.group(1)))
+    for line in title_texts:
+        line = re.sub(r"\s+", " ", line).strip()
+        if QUESTION_TITLE_RE.search(line) and len(line) <= 80 and not re.search(r"\b(Q\s*&\s*A|FAQ)\b", line, re.IGNORECASE):
+            p1.append(f"[P1 QUESTION_TITLE] HTML title '{line[:60]}' uses a rhetorical question hook.")
+
+    # Reuse the same deterministic prose checks as PPTX text frames.
+    normalized_lines = [re.sub(r"\s+", " ", line).strip() for line in visible.splitlines() if line.strip()]
+    for line in normalized_lines:
+        for label, pat in AI_PROSE_PATTERNS:
+            match = pat.search(_strip_urls(line))
+            if match:
+                p1.append(f"[P1 AI_PROSE_PATTERN] HTML ({label}): '{match.group(0)}' sounds templated/AI-like.")
+                break
+    hedge_count = len(DEFENSIVE_HEDGE_RE.findall(visible))
+    if hedge_count >= 3:
+        p1.append(f"[P1 DEFENSIVE_HEDGING] HTML contains {hedge_count} defensive boundary phrases.")
+    decorative_dots = len(DECORATIVE_DOT_RE.findall(visible))
+    if decorative_dots >= 10:
+        p1.append(f"[P1 DOT_SPAM] HTML uses {decorative_dots} decorative middle-dot separators.")
 
     return p0, p1
 
