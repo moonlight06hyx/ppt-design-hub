@@ -71,7 +71,7 @@ PAGE_NUM_RE = re.compile(r"^\s*(\d{1,3})\s*(?:/\s*(\d{1,3}))?\s*$")
 
 # Raw Unicode superscript/subscript block (U+2070-U+209F: ⁰⁴⁻⁹⁺⁻₀₋₉ₓₙ etc.)
 # Windows Microsoft YaHei / SimSun lack these glyphs and render tofu boxes (□□) in PowerPoint.
-UNICODE_SUBSUP_RE = re.compile(r"[\u2070-\u209F]")
+UNICODE_SUBSUP_RE = re.compile(r"[\u00B2\u00B3\u00B9\u2070-\u209F]")
 # Decorative spaced middle-dot separators ("A · B") or leading dot bullets ("· item"); ignores unit dots like "mS·cm"
 DECORATIVE_DOT_RE = re.compile(r"(?:\s·\s|^\s*·\s+)", re.MULTILINE)
 
@@ -104,7 +104,7 @@ P0_RULES = {
     "OUT_OF_BOUNDS", "DEFAULT_SHADOW", "PLACEHOLDER", "RAW_UNDERSCORE", "UNICODE_SUBSUP",
     "NON_WINDOWS_FONT", "TINY_FONT", "LOW_CONTRAST", "TEXT_COLLISION", "SPEAKER_NOTES",
     "PAGE_NUM_MISMATCH", "FOOTER_STUFFING", "BADGE_ORPHAN_WRAP", "IMAGE_DISTORTION",
-    "PLAN_PARSE_ERROR", "PDF_BLANK_PAGE", "PDF_ASPECT_RATIO",
+    "PLAN_PARSE_ERROR", "PDF_DEPENDENCY", "PDF_BLANK_PAGE", "PDF_ASPECT_RATIO",
 }
 
 
@@ -147,7 +147,7 @@ def _issue_record(item: str) -> Dict[str, Any]:
     severity = match.group(1) if match else "P1"
     rule = match.group(2) if match else "UNKNOWN"
     message = match.group(3) if match else item
-    slide_match = re.search(r"\bSlide\s+(\d+)", message)
+    slide_match = re.search(r"\b(?:Slide|Page)\s+(\d+)", message, re.IGNORECASE)
     shape_match = re.search(r"shape ['\"]([^'\"]+)['\"]", message)
     return {
         "severity": severity,
@@ -161,7 +161,12 @@ def _issue_record(item: str) -> Dict[str, Any]:
 
 
 def _filter_issues(items: List[str], ignored: Set[str]) -> List[str]:
-    return [item for item in items if _issue_record(item)["rule"].upper() not in ignored]
+    filtered = []
+    for item in items:
+        record = _issue_record(item)
+        if record["severity"] == "P0" or record["rule"].upper() not in ignored:
+            filtered.append(item)
+    return filtered
 
 
 def _find_placeholders(text: str) -> List[str]:
@@ -968,14 +973,21 @@ PLAN_COLUMNS = ("slide", "role", "title", "layout_pattern", "visual_carrier")
 
 
 def _parse_deck_plan(path: Path) -> Tuple[List[Dict[str, str]], List[str]]:
-    lines = path.read_text(encoding="utf-8").splitlines()
-    table_lines = [line.strip() for line in lines if line.strip().startswith("|")]
+    table_lines: List[str] = []
+    in_table = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            table_lines.append(stripped)
+            in_table = True
+        elif in_table:
+            break
     if len(table_lines) < 2:
         return [], ["[P0 PLAN_PARSE_ERROR] deck_plan.md must contain a Markdown table with five required columns."]
     header = [cell.strip().lower() for cell in table_lines[0].strip("|").split("|")]
     if tuple(header) != PLAN_COLUMNS:
         return [], [f"[P0 PLAN_PARSE_ERROR] Required columns are {', '.join(PLAN_COLUMNS)}."]
-    if not all(set(cell.strip("-:").strip()) == set() for cell in table_lines[1].strip("|").split("|")):
+    if not all(re.fullmatch(r":?-{3,}:?", cell.strip()) for cell in table_lines[1].strip("|").split("|")):
         return [], ["[P0 PLAN_PARSE_ERROR] The second table row must be the Markdown separator row."]
     rows: List[Dict[str, str]] = []
     for line in table_lines[2:]:
@@ -995,6 +1007,11 @@ def _plan_issues(path: Path, total_slides: int) -> List[str]:
         issues.append(f"[P1 PLAN_PAGE_COUNT] deck_plan.md contains {len(rows)} rows but the deck has {total_slides} slides.")
     previous_layout = None
     for row in rows:
+        if row["role"].lower() == "cover":
+            previous_layout = None
+            if QUESTION_TITLE_RE.search(row["title"]):
+                issues.append(f"[P1 PLAN_QUESTION_TITLE] Slide {row['slide']}: plan title '{row['title']}' is phrased as a question.")
+            continue
         if previous_layout and row["layout_pattern"] == previous_layout and row["role"].lower() not in {"cover", "closing"}:
             issues.append(
                 f"[P1 PLAN_LAYOUT_REPEAT] Slide {row['slide']}: adjacent content pages repeat layout_pattern '{row['layout_pattern']}'."
@@ -1005,12 +1022,18 @@ def _plan_issues(path: Path, total_slides: int) -> List[str]:
     return issues
 
 
-def _wall_of_text_issues(texts: List[Tuple[int, str]], threshold: int = 140) -> List[str]:
+def _wall_of_text_issues(texts: List[Tuple[Any, ...]], threshold: int = 140) -> List[str]:
     issues: List[str] = []
-    for slide, text in texts:
-        plain = re.sub(r"\s+", "", text)
-        if len(plain) > threshold or text.count("\n") >= 4:
-            issues.append(f"[P1 WALL_OF_TEXT] Slide {slide}:正文密度 {len(plain)} 字符超过 {threshold}，请拆分内容。")
+    for item in texts:
+        slide, text = item[:2]
+        width_pt = item[2] if len(item) > 2 else None
+        font_pt = item[3] if len(item) > 3 else None
+        paragraphs = [re.sub(r"\s+", "", paragraph) for paragraph in text.splitlines() if paragraph.strip()]
+        for paragraph in paragraphs:
+            estimated_lines = math.ceil(len(paragraph) * font_pt * 0.52 / width_pt) if width_pt and font_pt else 0
+            if len(paragraph) > threshold or estimated_lines >= 4:
+                issues.append(f"[P1 WALL_OF_TEXT] Slide {slide}:单段正文密度 {len(paragraph)} 字符，估算 {estimated_lines or '—'} 行，请拆分内容。")
+                break
     return issues
 
 
@@ -1021,11 +1044,18 @@ def _citation_numbers(text: str) -> Set[int]:
         token = match.group(1).strip()
         if re.search(r"^(图|表)\s*\d+$", token, re.IGNORECASE):
             continue
-        if re.match(r"^\d{3,}$", token):
+        if re.fullmatch(r"\d{3,}", token):
             continue
-        numbers = re.findall(r"\d+", token)
-        if numbers and not token.startswith("0"):
-            found.update(int(number) for number in numbers)
+        if not re.fullmatch(r"\d+(?:\s*(?:,|[-–])\s*\d+)*", token):
+            continue
+        if "." in token or token.startswith("0"):
+            continue
+        for part in re.split(r"\s*,\s*", token):
+            bounds = re.split(r"\s*[-–]\s*", part)
+            if len(bounds) == 1:
+                found.add(int(bounds[0]))
+            elif len(bounds) == 2 and int(bounds[1]) - int(bounds[0]) <= 50:
+                found.update(range(int(bounds[0]), int(bounds[1]) + 1))
     return found
 
 
@@ -1063,30 +1093,114 @@ def _chart_data_issues(slide_texts: List[Tuple[int, str]], meta_dir: Optional[Pa
     return issues
 
 
-def _slide_texts(prs) -> List[Tuple[int, str]]:
+def _html_slide_texts(content: str, include_tables: bool = True) -> List[Tuple[int, str]]:
+    containers = []
+    opening = re.compile(r"<(section|div)\b(?=[^>]*\bclass\s*=\s*(['\"])[^'\"]*\bslide\b[^'\"]*\2)[^>]*>", re.IGNORECASE)
+    for match in opening.finditer(content):
+        tag = match.group(1).lower()
+        token_re = re.compile(rf"</?{tag}\b[^>]*>", re.IGNORECASE)
+        depth = 1
+        end = len(content)
+        for token in token_re.finditer(content, match.end()):
+            if token.group(0).startswith("</"):
+                depth -= 1
+                if depth == 0:
+                    end = token.end()
+                    break
+            elif not token.group(0).endswith("/>"):
+                depth += 1
+        containers.append(content[match.start():end])
+    if not containers:
+        containers = [content]
+
+    result = []
+    for index, html in enumerate(containers, start=1):
+        html = re.sub(r"<nav\b[^>]*>.*?</nav\s*>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+        html = re.sub(r"<(?:div|section|span)\b(?=[^>]*(?:data-deck-ui|class\s*=\s*['\"][^'\"]*(?:foot|page-number)))[^>]*>.*?</(?:div|section|span)\s*>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+        if not include_tables:
+            html = re.sub(r"<table\b[^>]*>.*?</table\s*>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+        html = re.sub(r"<(script|style|svg)[^>]*>.*?</\1>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+        html = re.sub(r"</(?:p|div|li|h[1-6]|tr|section)\s*>", "\n", html, flags=re.IGNORECASE)
+        visible = re.sub(r"<[^>]+>", " ", html)
+        result.append((index, visible))
+    return result
+
+
+def _slide_texts(prs, include_tables: bool = True) -> List[Tuple[int, str]]:
     from pptx.oxml.ns import qn
 
     result = []
     for index, slide in enumerate(prs.slides, start=1):
         parts = []
-        for shape in slide.shapes:
-            if getattr(shape, "has_chart", False) or shape.has_table:
-                continue
-            if shape.has_text_frame and not shape._element.find(".//" + qn("m:oMath")):
-                parts.append(shape.text_frame.text)
+        def collect(shapes, x_origin=0.0, y_origin=0.0, x_scale=1.0, y_scale=1.0):
+            from pptx.enum.shapes import MSO_SHAPE_TYPE
+            for shape in shapes:
+                if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                    nx, ny, nsx, nsy, _ = _group_transform(shape, x_origin, y_origin, x_scale, y_scale)
+                    collect(shape.shapes, nx, ny, nsx, nsy)
+                elif getattr(shape, "has_chart", False):
+                    continue
+                elif shape.has_table:
+                    if include_tables:
+                        parts.extend(cell.text for row in shape.table.rows for cell in row.cells)
+                elif shape.has_text_frame and not shape._element.find(".//" + qn("m:oMath")):
+                    text = shape.text_frame.text
+                    _, box = _shape_box(shape, x_origin, y_origin, x_scale, y_scale)
+                    in_header = box[3] <= prs.slide_height * TOP_MARGIN_RATIO and len(text) <= 18
+                    in_footer = box[1] >= prs.slide_height * FOOTER_ZONE_RATIO and len(text) <= FOOTER_MAX_CHARS
+                    if include_tables or not (in_header or in_footer or PAGE_NUM_RE.fullmatch(text)):
+                        parts.append(text)
+        collect(slide.shapes)
         result.append((index, "\n".join(parts)))
+    return result
+
+
+def _slide_wall_texts(prs) -> List[Tuple[int, str, float, float]]:
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.oxml.ns import qn
+
+    result = []
+    for slide_number, slide in enumerate(prs.slides, start=1):
+        def collect(shapes, x_origin=0.0, y_origin=0.0, x_scale=1.0, y_scale=1.0):
+            for shape in shapes:
+                if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                    nx, ny, nsx, nsy, _ = _group_transform(shape, x_origin, y_origin, x_scale, y_scale)
+                    collect(shape.shapes, nx, ny, nsx, nsy)
+                    continue
+                if shape.has_table or not shape.has_text_frame or shape._element.find(".//" + qn("m:oMath")):
+                    continue
+                _, box = _shape_box(shape, x_origin, y_origin, x_scale, y_scale)
+                text = shape.text_frame.text
+                in_header = box[3] <= prs.slide_height * TOP_MARGIN_RATIO and len(text) <= 18
+                in_footer = box[1] >= prs.slide_height * FOOTER_ZONE_RATIO and len(text) <= FOOTER_MAX_CHARS
+                if in_header or in_footer or PAGE_NUM_RE.fullmatch(text):
+                    continue
+                width_pt = max(1.0, shape.width.inches * x_scale * 72.0)
+                for paragraph in shape.text_frame.paragraphs:
+                    paragraph_text = paragraph.text
+                    if not paragraph_text.strip():
+                        continue
+                    font_sizes = [run.font.size.pt for run in paragraph.runs if run.font.size is not None]
+                    if paragraph.font.size is not None:
+                        font_sizes.append(paragraph.font.size.pt)
+                    font_pt = max(font_sizes, default=18.0)
+                    result.append((slide_number, paragraph_text, width_pt, font_pt))
+        collect(slide.shapes)
     return result
 
 
 def _fix_unicode_in_paragraph(paragraph) -> bool:
     from pptx.oxml.ns import qn
-
-    mapping = {
-        "⁻": "-", "⁺": "+", "⁽": "(", "⁾": ")",
+    superscript = {
         "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
-        "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4", "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9",
-        "₊": "+", "₋": "-", "₍": "(", "₎": ")", "ₓ": "x", "ₙ": "n",
+        "⁺": "+", "⁻": "-", "⁼": "=", "⁽": "(", "⁾": ")", "ⁿ": "n", "ⁱ": "i",
     }
+    subscript = {
+        "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4", "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9",
+        "₊": "+", "₋": "-", "₌": "=", "₍": "(", "₎": ")", "ₐ": "a", "ₑ": "e", "ₒ": "o", "ₓ": "x", "ₔ": "e",
+        "ₕ": "h", "ₖ": "k", "ₗ": "l", "ₘ": "m", "ₙ": "n", "ₚ": "p", "ₛ": "s", "ₜ": "t",
+    }
+    mapping = {**superscript, **subscript}
     changed = False
     for run in list(paragraph._p.findall(qn("a:r"))):
         text_node = run.find(qn("a:t"))
@@ -1095,30 +1209,46 @@ def _fix_unicode_in_paragraph(paragraph) -> bool:
         text = text_node.text or ""
         index = paragraph._p.index(run)
         paragraph._p.remove(run)
+        segments = []
         for char in text:
+            kind = "sup" if char in superscript else "sub" if char in subscript else "normal"
+            if segments and segments[-1][0] == kind:
+                segments[-1][1] += mapping.get(char, char)
+            else:
+                segments.append([kind, mapping.get(char, char)])
+        for kind, value in segments:
             new_run = etree.Element(qn("a:r"))
             rpr = run.find(qn("a:rPr"))
             if rpr is not None:
                 new_run.append(copy.deepcopy(rpr))
-            new_t = etree.SubElement(new_run, qn("a:t"))
-            new_t.text = mapping.get(char, char)
-            if char in mapping and ord(char) >= 0x2070:
-                new_run.find(qn("a:rPr"))
+            if kind != "normal":
                 new_rpr = new_run.find(qn("a:rPr"))
                 if new_rpr is None:
                     new_rpr = etree.Element(qn("a:rPr"))
                     new_run.insert(0, new_rpr)
-                new_rpr.set("baseline", "30000" if 0x2070 <= ord(char) <= 0x207F else "-25000")
-            if text.startswith(char) or text.endswith(char):
-                if char.isspace():
-                    new_t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                new_rpr.set("baseline", "30000" if kind == "sup" else "-25000")
+            new_t = etree.SubElement(new_run, qn("a:t"))
+            new_t.text = value
+            if value[:1].isspace() or value[-1:].isspace():
+                new_t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             paragraph._p.insert(index, new_run)
             index += 1
         changed = True
     return changed
 
 
-def _fix_pptx(path: Path, allow_notes: bool, in_place: bool) -> Tuple[Path, List[str], List[str]]:
+_last_fix_affected: List[str] = []
+
+
+def _fix_pptx(
+    path: Path,
+    allow_notes: bool,
+    in_place: bool,
+    profile: str = "academic",
+    plan: Optional[Path] = None,
+    charts_meta_dir: Optional[Path] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[Path, List[str], List[str]]:
     from pptx import Presentation
     from pptx.oxml.ns import qn
 
@@ -1147,32 +1277,50 @@ def _fix_pptx(path: Path, allow_notes: bool, in_place: bool) -> Tuple[Path, List
                     if not alphas or min(alphas) > 15000:
                         effect_lst.remove(shadow)
                         affected.append(f"{shape.name}: outerShdw")
-        if shape.has_text_frame:
-            for paragraph in shape.text_frame.paragraphs:
-                if _fix_unicode_in_paragraph(paragraph):
-                    affected.append(f"{shape.name}: UNICODE_SUBSUP")
-                for run in paragraph.runs:
-                    replace_font = any(_is_non_windows_font(owner.name) for owner in (run.font, paragraph.font))
-                    for owner in (run.font, paragraph.font):
-                        if _is_non_windows_font(owner.name):
-                            owner.name = "Microsoft YaHei"
-                            affected.append(f"{shape.name}: NON_WINDOWS_FONT")
-                    rpr = run._r.get_or_add_rPr()
-                    nodes = [rpr.find(qn(tag)) for tag in ("a:latin", "a:ea", "a:cs")]
-                    replace_font = replace_font or any(node is not None and _is_non_windows_font(node.get("typeface")) for node in nodes)
-                    if replace_font:
-                        for tag, node in zip(("a:latin", "a:ea", "a:cs"), nodes):
-                            if node is None:
-                                node = etree.Element(qn(tag))
-                                after_tags = {qn(name) for name in ("a:sym", "a:hlinkClick", "a:hlinkMouseOver", "a:rtl", "a:extLst")}
-                                insert_at = len(rpr)
-                                for position, child in enumerate(rpr):
-                                    if child.tag in after_tags:
-                                        insert_at = position
-                                        break
-                                rpr.insert(insert_at, node)
-                            node.set("typeface", "Microsoft YaHei")
+        paragraphs = list(shape.text_frame.paragraphs) if shape.has_text_frame else []
+        if getattr(shape, "has_table", False):
+            paragraphs.extend(paragraph for row in shape.table.rows for cell in row.cells for paragraph in cell.text_frame.paragraphs)
+        for paragraph in paragraphs:
+            ppr = paragraph._p.find(qn("a:pPr"))
+            default_rpr = ppr.find(qn("a:defRPr")) if ppr is not None else None
+            default_fonts = []
+            if default_rpr is not None:
+                default_fonts = [default_rpr.find(qn(tag)) for tag in ("a:latin", "a:ea", "a:cs")]
+            if any(node is not None and _is_non_windows_font(node.get("typeface")) for node in default_fonts):
+                after_tags = {qn(name) for name in ("a:sym", "a:hlinkClick", "a:hlinkMouseOver", "a:rtl", "a:extLst")}
+                for tag in ("a:latin", "a:ea", "a:cs"):
+                    node = default_rpr.find(qn(tag))
+                    if node is not None:
+                        default_rpr.remove(node)
+                    else:
+                        node = etree.Element(qn(tag))
+                    node.set("typeface", "Microsoft YaHei")
+                    insert_at = next((i for i, child in enumerate(default_rpr) if child.tag in after_tags), len(default_rpr))
+                    default_rpr.insert(insert_at, node)
+                affected.append(f"{shape.name}: NON_WINDOWS_FONT")
+            if _fix_unicode_in_paragraph(paragraph):
+                affected.append(f"{shape.name}: UNICODE_SUBSUP")
+            for run in paragraph.runs:
+                replace_font = any(_is_non_windows_font(owner.name) for owner in (run.font, paragraph.font))
+                for owner in (run.font, paragraph.font):
+                    if _is_non_windows_font(owner.name):
+                        owner.name = "Microsoft YaHei"
                         affected.append(f"{shape.name}: NON_WINDOWS_FONT")
+                rpr = run._r.get_or_add_rPr()
+                nodes = [rpr.find(qn(tag)) for tag in ("a:latin", "a:ea", "a:cs")]
+                replace_font = replace_font or any(node is not None and _is_non_windows_font(node.get("typeface")) for node in nodes)
+                if replace_font:
+                    after_tags = {qn(name) for name in ("a:sym", "a:hlinkClick", "a:hlinkMouseOver", "a:rtl", "a:extLst")}
+                    for tag in ("a:latin", "a:ea", "a:cs"):
+                        node = rpr.find(qn(tag))
+                        if node is not None:
+                            rpr.remove(node)
+                        else:
+                            node = etree.Element(qn(tag))
+                        node.set("typeface", "Microsoft YaHei")
+                        insert_at = next((i for i, child in enumerate(rpr) if child.tag in after_tags), len(rpr))
+                        rpr.insert(insert_at, node)
+                    affected.append(f"{shape.name}: NON_WINDOWS_FONT")
 
     for index, slide in enumerate(prs.slides, start=1):
         if not allow_notes and slide.has_notes_slide:
@@ -1181,11 +1329,16 @@ def _fix_pptx(path: Path, allow_notes: bool, in_place: bool) -> Tuple[Path, List
                 affected.append(f"Slide {index}: SPEAKER_NOTES")
             except Exception:
                 pass
+        slide_affected_start = len(affected)
         for shape in slide.shapes:
             visit(shape)
+        if any("NON_WINDOWS_FONT" in item for item in affected[slide_affected_start:]):
+            affected.append(f"Slide {index}: NON_WINDOWS_FONT_REPLACED")
     output = path if in_place else path.with_name(f"{path.stem}_fixed{path.suffix}")
     prs.save(str(output))
-    p0, p1 = lint_pptx(output, allow_notes=allow_notes)
+    global _last_fix_affected
+    _last_fix_affected = affected
+    p0, p1 = lint_pptx(output, allow_notes=allow_notes, profile=profile, plan=plan, charts_meta_dir=charts_meta_dir, config=config)
     return output, p0, p1
 
 
@@ -1200,6 +1353,9 @@ def lint_pptx(
     from pptx import Presentation
 
     prs = Presentation(str(path))
+    if charts_meta_dir is None:
+        candidate = path.parent / "intermediate" / "charts"
+        charts_meta_dir = candidate if candidate.exists() else None
     slide_w = prs.slide_width.inches
     slide_h = prs.slide_height.inches
     total_slides = len(prs.slides)
@@ -1302,7 +1458,7 @@ def lint_pptx(
             )
 
     # Check abrupt dark-cover / dark-closing bookend split against light body slides
-    if len(slide_bg_lums) >= 4:
+    if len(slide_bg_lums) >= 4 and profile != "ppt-master":
         body_lums = [lum for s, lum in slide_bg_lums[1:-1]]
         light_body_ratio = sum(1 for lum in body_lums if lum > 0.72) / max(len(body_lums), 1)
         first_dark = slide_bg_lums[0][1] < 0.15
@@ -1338,13 +1494,16 @@ def lint_pptx(
         )
 
     slide_texts = _slide_texts(prs)
+    wall_slide_texts = _slide_wall_texts(prs)
     thresholds = (config or {}).get("thresholds", {})
     wall_threshold = int(thresholds.get("wall_of_text", 260 if profile in {"relaxed", "yu-apple"} else 140))
     wall_texts = [
-        (slide, text) for slide, text in slide_texts
-        if slide > 1 and not re.search(r"参考文献|references", text, re.IGNORECASE) and text.strip()
+        (slide, text, width_pt, font_pt) for slide, text, width_pt, font_pt in wall_slide_texts
+        if slide > 1 and not re.search(r"参考文献|references|目录|contents", text, re.IGNORECASE) and text.strip()
     ]
-    p1.extend(_wall_of_text_issues(wall_texts, wall_threshold))
+    if profile != "ppt-master":
+        p1.extend(_wall_of_text_issues(wall_texts, wall_threshold))
+    p1 = [item for item in p1 if profile != "ppt-master" or _issue_record(item)["rule"] != "WASHED_OUT_BODY"]
     p1.extend(_citation_issues(slide_texts))
     p1.extend(_chart_data_issues(slide_texts, charts_meta_dir))
     if plan is not None:
@@ -1422,6 +1581,9 @@ def lint_html(
     config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[str], List[str]]:
     content = path.read_text(encoding="utf-8", errors="ignore")
+    if charts_meta_dir is None:
+        candidate = path.parent / "intermediate" / "charts"
+        charts_meta_dir = candidate if candidate.exists() else None
     p0: List[str] = []
     p1: List[str] = []
 
@@ -1508,9 +1670,12 @@ def lint_html(
 
     thresholds = (config or {}).get("thresholds", {})
     wall_threshold = int(thresholds.get("wall_of_text", 260 if profile in {"relaxed", "yu-apple"} else 140))
-    p1.extend(_wall_of_text_issues([(1, visible)], wall_threshold))
-    p1.extend(_citation_issues([(1, visible)]))
-    p1.extend(_chart_data_issues([(1, visible)], charts_meta_dir))
+    html_wall_texts = _html_slide_texts(content, include_tables=False)
+    html_slide_texts = _html_slide_texts(content, include_tables=True)
+    if profile != "ppt-master":
+        p1.extend(_wall_of_text_issues(html_wall_texts, wall_threshold))
+    p1.extend(_citation_issues(html_slide_texts))
+    p1.extend(_chart_data_issues(html_slide_texts, charts_meta_dir))
 
     return p0, p1
 
@@ -1533,6 +1698,7 @@ def lint_pdf(
     p1: List[str] = []
     file_size = path.stat().st_size
     with fitz.open(str(path)) as doc:
+        page_count = len(doc)
         if plan is not None:
             plan_p = _plan_issues(plan, len(doc))
             p0.extend(item for item in plan_p if item.startswith("[P0"))
@@ -1584,18 +1750,27 @@ def lint_pdf(
             try:
                 for font in page.get_fonts(full=True):
                     font_xref = int(font[0])
-                    descriptor_ref = doc.xref_get_key(font_xref, "FontDescriptor")[1]
-                    descriptor_match = re.search(r"(\d+)\s+0\s+R", descriptor_ref or "")
-                    descriptor_xref = int(descriptor_match.group(1)) if descriptor_match else font_xref
-                    descriptor = doc.xref_object(descriptor_xref, compressed=False)
-                    if not re.search(r"/FontFile(?:2|3)?\b", descriptor):
+                    descriptor_objects = [font_xref]
+                    descendants = doc.xref_get_key(font_xref, "DescendantFonts")[1]
+                    descriptor_objects.extend(int(value) for value in re.findall(r"(\d+)\s+0\s+R", descendants or ""))
+                    embedded = False
+                    for object_xref in descriptor_objects:
+                        descriptor_ref = doc.xref_get_key(object_xref, "FontDescriptor")[1]
+                        descriptor_match = re.search(r"(\d+)\s+0\s+R", descriptor_ref or "")
+                        descriptor_xref = int(descriptor_match.group(1)) if descriptor_match else object_xref
+                        descriptor = doc.xref_object(descriptor_xref, compressed=False)
+                        embedded = embedded or bool(re.search(r"/FontFile(?:2|3)?\b", descriptor))
+                    if not embedded:
                         p1.append(f"[P1 PDF_FONT_NOT_EMBEDDED] Page {index}: font '{font[3]}' has no embedded font stream.")
             except Exception:
                 pass
     thresholds = (config or {}).get("thresholds", {})
     max_bytes = int(thresholds.get("pdf_bloat_bytes", 30 * 1024 * 1024))
-    if file_size > max_bytes:
-        p1.append(f"[P1 PDF_BLOAT] PDF size {file_size} bytes exceeds {max_bytes} bytes.")
+    average_page_bytes = file_size / max(page_count, 1)
+    if file_size > max_bytes or average_page_bytes > 3 * 1024 * 1024:
+        p1.append(f"[P1 PDF_BLOAT] PDF size {file_size} bytes or average page size {average_page_bytes:.0f} bytes exceeds the configured limit.")
+    if profile == "yu-apple":
+        p1 = [item for item in p1 if not ("PDF_FONT_NOT_EMBEDDED" in item and re.search(r"PingFang SC|Noto Sans CJK SC", item, re.IGNORECASE))]
     return p0, p1
 
 
@@ -1634,8 +1809,14 @@ def main() -> int:
         if suffix != ".pptx":
             print("[ERROR] --fix is supported only for .pptx", file=sys.stderr)
             return 2
-        output_path, p0, p1 = _fix_pptx(args.deck, args.allow_notes, args.in_place)
-        print(f"Fixed deck written to: {output_path}")
+        output_path, p0, p1 = _fix_pptx(
+            args.deck, args.allow_notes, args.in_place, args.profile, args.plan, args.charts_meta_dir, config
+        )
+        if not args.json:
+            print(f"Fixed deck written to: {output_path}")
+            fixed_pages = sorted({int(match.group(1)) for item in _last_fix_affected if "NON_WINDOWS_FONT_REPLACED" in item for match in [re.search(r"Slide (\d+)", item)] if match})
+            if fixed_pages:
+                print(f"NON_WINDOWS_FONT 替换页码：{fixed_pages}。字体替换可能改变换行，请复核这些页面。")
     elif suffix == ".pptx":
         p0, p1 = lint_pptx(
             args.deck,
@@ -1664,12 +1845,13 @@ def main() -> int:
         hidden_count = max(0, len(display) - args.max_issues)
         display = display[:args.max_issues]
 
-    sha = hashlib.sha256(args.deck.read_bytes()).hexdigest()[:8]
+    receipt_path = output_path if args.fix else args.deck
+    sha = hashlib.sha256(receipt_path.read_bytes()).hexdigest()[:8]
     result = "FAIL" if p0 else "PASS"
     if args.json:
         payload = {
             "tool_version": TOOL_VERSION,
-            "deck": str(args.deck),
+            "deck": str(receipt_path),
             "sha256": sha,
             "issues": [_issue_record(item) for item in display],
             "p0_count": len(p0),

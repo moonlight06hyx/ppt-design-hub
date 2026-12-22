@@ -309,7 +309,12 @@ def apply_mpl_theme(
     import matplotlib as mpl
     from matplotlib import font_manager
     from cycler import cycler
+    import sys
 
+    if sys.platform == "darwin":
+        font_families = ("PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "DengXian") + font_families
+    elif sys.platform.startswith("linux"):
+        font_families = ("Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "DengXian") + font_families
     detected = []
     for candidate in font_families:
         try:
@@ -382,7 +387,7 @@ def render_formula_png(
         fig2.savefig(out, transparent=True, dpi=dpi, bbox_inches="tight", pad_inches=0.04)
         return out
     except Exception as exc:
-        raise RuntimeError(f"Formula rendering failed for {latex_expr!r}. Use a supported matplotlib mathtext expression.") from exc
+        raise RuntimeError(f"Formula rendering failed for {latex_expr!r}. Use a supported matplotlib mathtext expression or insert a pre-rendered formula image.") from exc
     finally:
         if fig is not None:
             plt.close(fig)
@@ -405,8 +410,10 @@ def audit_and_save_fig(
         bar_containers = [container for container in containers if container.__class__.__name__ == "BarContainer"]
         if is_bar is True:
             bar_containers = containers
+        elif is_bar is False:
+            bar_containers = []
         if bar_containers and not allow_broken_axis and ax.get_xscale() != "log" and ax.get_yscale() != "log":
-            horizontal = any(getattr(patch, "get_width", lambda: 0)() > getattr(patch, "get_height", lambda: 0)() for container in bar_containers for patch in container.patches)
+            horizontal = any(getattr(container, "orientation", None) == "horizontal" for container in bar_containers)
             lower, upper = ax.get_xlim() if horizontal else ax.get_ylim()
             if lower > 0 or upper < 0:
                 warnings_found.append("[P1 CHART_ZERO_BASELINE] Bar chart axis does not include zero.")
@@ -414,7 +421,13 @@ def audit_and_save_fig(
         fig.canvas.draw()
         renderer = fig.canvas.get_renderer()
         width, height = fig.canvas.get_width_height()
-        texts = [text for ax in axes for text in ax.texts if text.get_visible() and text.get_text().strip()]
+        texts = [text for ax in axes for text in [ax.title, ax.xaxis.label, ax.yaxis.label, *ax.get_xticklabels(), *ax.get_yticklabels(), *ax.texts] if text.get_visible() and text.get_text().strip()]
+        for ax in axes:
+            legend = ax.get_legend()
+            if legend:
+                texts.extend(text for text in legend.get_texts() if text.get_visible() and text.get_text().strip())
+        if getattr(fig, "_suptitle", None) is not None:
+            texts.append(fig._suptitle)
         for index, first in enumerate(texts):
             first_box = first.get_window_extent(renderer=renderer)
             if first_box.x0 < 0 or first_box.y0 < 0 or first_box.x1 > width or first_box.y1 > height:
@@ -427,17 +440,23 @@ def audit_and_save_fig(
                     warnings_found.append("[P1 CHART_TEXT_COLLISION] Chart text boxes overlap.")
     except Exception as exc:
         warnings_found.append(f"[P1 CHART_AUDIT_ERROR] {exc}")
-    chinese = any("\u4e00" <= char <= "\u9fff" for ax in axes for text in ax.texts for char in text.get_text())
-    if chinese:
-        families = [text.get_fontproperties().get_name() for ax in axes for text in ax.texts]
-        if families and all("dejavu" in family.lower() for family in families):
-            warnings_found.append("[P1 CJK_FONT_FALLBACK] Chinese chart text resolved to DejaVu Sans.")
+    from matplotlib import font_manager
+    for text in texts:
+        if any("\u4e00" <= char <= "\u9fff" for char in text.get_text()):
+            try:
+                resolved = font_manager.findfont(text.get_fontproperties(), fallback_to_default=False)
+            except Exception:
+                resolved = "DejaVuSans.ttf"
+            if "dejavu" in Path(resolved).name.lower():
+                warnings_found.append("[P1 CJK_FONT_FALLBACK] Chinese chart text resolved to DejaVu Sans.")
+                break
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, transparent=True, dpi=fig.dpi if hasattr(fig, "dpi") else 300, bbox_inches="tight")
     metadata = meta or {}
     if metadata:
-        meta_path = out.parent / f"{out.stem}.meta.json"
+        meta_dir = out.parent if out.parent.name == "charts" and out.parent.parent.name == "intermediate" else out.parent.parent / "intermediate" / "charts"
+        meta_path = meta_dir / f"{out.stem}.meta.json"
         meta_path.parent.mkdir(parents=True, exist_ok=True)
         meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     for warning in warnings_found:
